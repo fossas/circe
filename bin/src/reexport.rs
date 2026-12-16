@@ -1,3 +1,4 @@
+use async_tar::Builder;
 use async_tempfile::TempFile;
 use circe_lib::{
     docker::{Daemon, Tarball},
@@ -11,7 +12,6 @@ use derive_more::Debug;
 use pluralizer::pluralize;
 use std::{path::PathBuf, str::FromStr};
 use tap::Pipe;
-use tokio_tar::Builder;
 use tracing::{debug, info, warn};
 
 use crate::{extract::Target, try_strategies, Outcome};
@@ -142,7 +142,7 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
     // - https://github.com/fossas/fossa-cli/blob/65046d8b1935a2693e6f30869afbc2efb868352e/src/Container/Tarball.hs#L74
     //
     // It's a lot less error prone to use the disk as working state for the tarball we create:
-    // the `tokio-tar` library automatically creates a lot of metadata for us if it can use an on-disk artifact
+    // the `async-tar` library automatically creates a lot of metadata for us if it can use an on-disk artifact
     // which we'd otherwise be stuck recreating.
     //
     // While this comes at the cost of a little more IO (we're indirecting through the disk)

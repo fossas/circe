@@ -48,7 +48,7 @@ bollard = "0.19.0"
 enum_delegate = "0.2.0"
 enum_dispatch = "0.3.13"
 async-stream = "0.3.6"
-astral-tokio-tar = "0.5.6"
+async-tar = { version = "0.7.0", default-features = false, features = ["runtime-tokio"] }
 
 [dev-dependencies]
 async-walkdir = "2.0.0"

@@ -14,6 +14,7 @@ use crate::{
     transform::Chunk,
     Authentication, Digest, FilterMatch, Filters, Layer, Reference, Source,
 };
+use async_tar::{Archive, Entry};
 use async_tempfile::TempFile;
 use base64::Engine;
 use bollard::Docker;
@@ -27,7 +28,6 @@ use futures_lite::{Stream, StreamExt};
 use serde::Deserialize;
 use tap::{Pipe, TapFallible};
 use tokio::{fs::File, io::AsyncWriteExt};
-use tokio_tar::{Archive, Entry};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, info, warn};
 
@@ -498,7 +498,7 @@ impl DockerManifest {
             .await
             .context("open docker tarball")?;
 
-        let mut archive = Archive::new(archive);
+        let archive = Archive::new(archive);
         archive.entries().context("read entries")?.then(
             async |entry: Result<Entry<Archive<File>>, std::io::Error>| -> Result<Option<DockerManifest>> {
                 let entry = entry.context("read tarball entry")?;

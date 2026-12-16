@@ -5,6 +5,7 @@ use std::{
     pin::Pin,
 };
 
+use async_tar::{Archive, Entry};
 use async_tempfile::TempFile;
 use bytes::{Bytes, BytesMut};
 use color_eyre::{
@@ -16,7 +17,6 @@ use os_str_bytes::OsStrBytesExt;
 use serde::de::DeserializeOwned;
 use tap::Pipe;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufWriter};
-use tokio_tar::{Archive, Entry};
 use tokio_util::io::{ReaderStream, StreamReader};
 use tracing::{debug, warn};
 
@@ -188,7 +188,7 @@ pub async fn extract_file(
         .await
         .context("open docker tarball")?;
 
-    let mut archive = Archive::new(archive);
+    let archive = Archive::new(archive);
     let mut entries = archive.entries().context("read entries")?;
     while let Some(entry) = entries.next().await {
         let entry = entry.context("read entry")?;
@@ -213,7 +213,7 @@ pub async fn apply_tarball(
     output: &Path,
 ) -> Result<()> {
     let reader = StreamReader::new(stream);
-    let mut archive = Archive::new(reader);
+    let archive = Archive::new(reader);
     let mut entries = archive.entries().context("read entries from tar")?;
 
     // Future improvement: the OCI spec guarantees that paths will not repeat within the same layer,
@@ -224,7 +224,7 @@ pub async fn apply_tarball(
     // without buffering- maybe we could read the tar entries while streaming to disk,
     // and then divide them among workers that apply them to disk concurrently?
     while let Some(entry) = entries.next().await {
-        let mut entry = unwrap_warn!(entry, continue, "read entry");
+        let mut entry = entry.context("read entry")?;
         let path = unwrap_warn!(entry.path(), continue, "read entry path");
 
         // Paths inside the container are relative to the root of the container;
@@ -272,7 +272,11 @@ pub async fn apply_tarball(
         // Otherwise, apply the file as normal.
         // Both _new_ and _changed_ files are handled the same way:
         // the layer contains the entire file content, so we just overwrite the file.
-        if unwrap_warn!(entry.unpack_in(output).await, continue, "unpack {path:?}").is_none() {
+        if !unwrap_warn!(
+            unpack_entry(&mut entry, output).await,
+            continue,
+            "unpack {path:?}"
+        ) {
             warn!(?path, "skip: tried to write outside of output directory");
             continue;
         }
@@ -283,16 +287,56 @@ pub async fn apply_tarball(
     Ok(())
 }
 
+/// Unpack a single entry into the output directory.
+/// Returns false if the entry was skipped because its path is outside of the output directory.
+///
+/// This differs from [`Entry::unpack_in`] in two ways:
+/// - A symlink replaces an existing file or symlink, since a layer may replace a file from the layer below it.
+/// - The owner can always read and write what was unpacked. Layers may contain read-only directories,
+///   and only root could create the files inside them.
+#[tracing::instrument(skip(entry))]
+async fn unpack_entry<R: AsyncRead + Unpin>(
+    entry: &mut Entry<R>,
+    output: &Path,
+) -> std::io::Result<bool> {
+    let kind = entry.header().entry_type();
+    let path = output.join(strip_root(entry.path()?));
+
+    let unpacked = match entry.unpack_in(output).await {
+        // `unpack_in` has already checked that the parent directory is inside `output`,
+        // so it's safe to remove the existing file.
+        Err(err) if kind.is_symlink() && err.kind() == std::io::ErrorKind::AlreadyExists => {
+            tokio::fs::remove_file(&path).await?;
+            entry.unpack_in(output).await?
+        }
+        result => result?,
+    };
+
+    #[cfg(unix)]
+    if unpacked && (kind.is_dir() || kind.is_file()) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = tokio::fs::symlink_metadata(&path).await?.permissions();
+        let owner = if kind.is_dir() { 0o700 } else { 0o600 };
+        if permissions.mode() & owner != owner {
+            permissions.set_mode(permissions.mode() | owner);
+            tokio::fs::set_permissions(&path, permissions).await?;
+        }
+    }
+
+    Ok(unpacked)
+}
+
 /// Enumerate files in a tarball.
 #[tracing::instrument(skip(stream))]
 pub async fn enumerate_tarball(stream: impl Stream<Item = Chunk> + Unpin) -> Result<Vec<String>> {
     let reader = StreamReader::new(stream);
-    let mut archive = Archive::new(reader);
+    let archive = Archive::new(reader);
     let mut entries = archive.entries().context("read entries from tar")?;
 
     let mut files = Vec::new();
     while let Some(entry) = entries.next().await {
-        let entry = unwrap_warn!(entry, continue, "read entry");
+        let entry = entry.context("read entry")?;
         let path = unwrap_warn!(entry.path(), continue, "read entry path");
         debug!(?path, "enumerate");
         files.push(path.to_string_lossy().to_string());
@@ -431,6 +475,7 @@ fn is_whiteout(path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_tar::{Builder, EntryType, Header};
     use pretty_assertions::assert_eq;
     use simple_test_case::test_case;
 
@@ -453,5 +498,110 @@ mod tests {
         let relative = compute_symlink_target(src, dst)?;
         pretty_assertions::assert_eq!(expected, relative);
         Ok(())
+    }
+
+    enum Node {
+        Dir(u32),
+        File(u32, &'static str),
+        Symlink(&'static str),
+    }
+
+    async fn layer(nodes: &[(&str, Node)]) -> Vec<u8> {
+        let mut builder = Builder::new(Vec::new());
+        for (path, node) in nodes {
+            let mut header = Header::new_gnu();
+            let content = match node {
+                Node::Dir(mode) => {
+                    header.set_entry_type(EntryType::Directory);
+                    header.set_mode(*mode);
+                    ""
+                }
+                Node::File(mode, content) => {
+                    header.set_entry_type(EntryType::Regular);
+                    header.set_mode(*mode);
+                    content
+                }
+                Node::Symlink(target) => {
+                    header.set_entry_type(EntryType::Symlink);
+                    header.set_mode(0o777);
+                    header.set_link_name(target).expect("set link name");
+                    ""
+                }
+            };
+            header.set_size(content.len() as u64);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, content.as_bytes())
+                .await
+                .expect("append entry");
+        }
+        builder.into_inner().await.expect("finish layer")
+    }
+
+    fn chunks(content: &[u8]) -> impl Stream<Item = Chunk> + Unpin {
+        futures_lite::stream::iter([Ok(Bytes::copy_from_slice(content))])
+    }
+
+    async fn apply(content: &[u8], output: &Path) -> Result<()> {
+        apply_tarball(&Filters::parse_glob(["**"])?, chunks(content), output).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn later_layer_replaces_file_with_symlink() -> Result<()> {
+        let output = async_tempfile::TempDir::new().await?;
+        let lower = layer(&[
+            ("bin/sh", Node::File(0o755, "old")),
+            ("bin/link", Node::Symlink("old-target")),
+            ("bin/new", Node::File(0o755, "new")),
+        ])
+        .await;
+        let upper = layer(&[
+            ("bin/sh", Node::Symlink("new")),
+            ("bin/link", Node::Symlink("new")),
+        ])
+        .await;
+
+        apply(&lower, output.dir_path()).await?;
+        apply(&upper, output.dir_path()).await?;
+
+        for link in ["bin/sh", "bin/link"] {
+            let target = tokio::fs::read_link(output.dir_path().join(link)).await?;
+            assert_eq!(target, Path::new("new"), "{link} points to new target");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unpacks_files_inside_read_only_directories() -> Result<()> {
+        let output = async_tempfile::TempDir::new().await?;
+        let content = layer(&[
+            ("store", Node::Dir(0o555)),
+            ("store/pkg", Node::Dir(0o000)),
+            ("store/pkg/file", Node::File(0o000, "content")),
+        ])
+        .await;
+
+        apply(&content, output.dir_path()).await?;
+
+        let file = output.dir_path().join("store/pkg/file");
+        assert_eq!(tokio::fs::read_to_string(file).await?, "content");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncated_layer_is_an_error() {
+        let output = async_tempfile::TempDir::new().await.expect("tempdir");
+        let content = layer(&[("a", Node::File(0o644, "a")), ("b", Node::File(0o644, "b"))]).await;
+
+        // Each small file takes a 512 byte header and a 512 byte data block,
+        // so this cuts the archive inside the header of the second file.
+        let truncated = &content[..1024 + 100];
+        let _ = apply(truncated, output.dir_path())
+            .await
+            .expect_err("apply truncated layer");
+        let _ = enumerate_tarball(chunks(truncated))
+            .await
+            .expect_err("enumerate truncated layer");
     }
 }
