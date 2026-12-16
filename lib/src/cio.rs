@@ -9,11 +9,10 @@ use async_tempfile::TempFile;
 use bytes::{Bytes, BytesMut};
 use color_eyre::{
     eyre::{Context, OptionExt},
-    Result, Section, SectionExt,
+    Result,
 };
 use futures_lite::{Stream, StreamExt};
 use os_str_bytes::OsStrBytesExt;
-use serde::de::DeserializeOwned;
 use tap::Pipe;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio_tar::{Archive, Entry};
@@ -114,66 +113,6 @@ pub async fn collect_tmp<E: std::error::Error + Send + Sync + 'static>(
     let file = writer.into_inner();
     file.sync_all().await.context("sync file")?;
     Ok(file)
-}
-
-/// Buffer the contents of a byte stream.
-/// Limited to 100MB of memory.
-#[tracing::instrument(skip(stream))]
-pub async fn collect_buf(stream: impl Stream<Item = Chunk> + Unpin) -> Result<Bytes> {
-    let mut read = StreamReader::new(stream.take(100 * 1024 * 1024));
-    let mut buf = Vec::new();
-    read.read_to_end(&mut buf).await.context("read file")?;
-    Ok(Bytes::from(buf))
-}
-
-/// Collect the contents of a byte stream and parse them as JSON.
-/// Limited to 100MB of buffered memory; the parsed JSON object can be larger.
-#[tracing::instrument(skip(stream))]
-pub async fn collect_json<T: DeserializeOwned>(
-    stream: impl Stream<Item = Chunk> + Unpin,
-) -> Result<T> {
-    let content = collect_buf(stream).await?;
-    serde_json::from_slice(&content)
-        .context("parse json")
-        .with_section(|| display_maybe_json(&content).header("Content"))
-}
-
-fn display_maybe_json(content: &[u8]) -> String {
-    if content.iter().take(8000).any(|&b| b == b'\0') {
-        String::from("<binary>")
-    } else if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&content) {
-        json.to_string()
-    } else {
-        String::from_utf8_lossy(content).to_string()
-    }
-}
-
-/// Read a the buffered contents of a specific file out of a tarball.
-/// Returns the parsed contents and path of the first file for which the closure evaluates to `true`.
-/// If no file is found, this function returns `None`.
-#[tracing::instrument(skip(closure))]
-pub async fn extract_json<T: DeserializeOwned>(
-    tarball: &Path,
-    closure: impl Fn(&Path) -> bool,
-) -> Result<Option<T>> {
-    match extract_file(tarball, closure).await? {
-        Some(stream) => collect_json(stream).await.map(Some),
-        None => Ok(None),
-    }
-}
-
-/// Read a the buffered contents of a specific file out of a tarball.
-/// Returns the contents of the first file for which the closure evaluates to `true`.
-/// If no file is found, this function returns `None`.
-#[tracing::instrument(skip(closure))]
-pub async fn extract_file_buf(
-    tarball: &Path,
-    closure: impl Fn(&Path) -> bool,
-) -> Result<Option<Bytes>> {
-    match extract_file(tarball, closure).await? {
-        Some(stream) => collect_buf(stream).await.map(Some),
-        None => Ok(None),
-    }
 }
 
 /// Read a the contents of a specific file out of a tarball.

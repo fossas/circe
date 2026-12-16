@@ -28,6 +28,7 @@ use strum::{AsRefStr, EnumIter, IntoEnumIterator};
 use tap::{Pipe, Tap};
 use tracing::{debug, warn};
 
+mod archive;
 mod cio;
 pub mod docker;
 mod ext;
