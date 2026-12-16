@@ -239,7 +239,6 @@ impl Contents {
                 continue;
             }
 
-            let size = entry.header().size().context("read entry size")?;
             let mut content = Vec::new();
             (&mut entry)
                 .take(4)
@@ -251,15 +250,20 @@ impl Contents {
                 .iter()
                 .find(|b| !b.is_ascii_whitespace())
                 .is_some_and(|b| matches!(b, b'{' | b'['));
-            let json = if is_json && size <= MAX_JSON_SIZE {
-                entry
+            if is_json {
+                (&mut entry)
+                    .take(MAX_JSON_SIZE)
                     .read_to_end(&mut content)
                     .await
                     .context("read entry")?;
-                Some(content)
-            } else {
-                None
-            };
+            }
+
+            // The size in the entry header is wrong for files over 8 GiB, so count the bytes.
+            let unread = tokio::io::copy(&mut entry, &mut tokio::io::sink())
+                .await
+                .context("read rest of entry")?;
+            let size = content.len() as u64 + unread;
+            let json = (is_json && unread == 0).then_some(content);
 
             debug!(?path, %media_type, "found file in archive");
             let file = File {
