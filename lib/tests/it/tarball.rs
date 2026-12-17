@@ -8,8 +8,8 @@ use color_eyre::{eyre::OptionExt, Result};
 use pretty_assertions::assert_eq;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
+use tar::{Builder, EntryType, Header};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio_tar::{Builder, EntryType, Header};
 
 /// Builds archives in memory, one entry at a time.
 struct TestArchive(Builder<Vec<u8>>);
@@ -19,37 +19,35 @@ impl TestArchive {
         Self(Builder::new(Vec::new()))
     }
 
-    async fn file(mut self, path: &str, content: &[u8]) -> Result<Self> {
+    fn file(mut self, path: &str, content: &[u8]) -> Result<Self> {
         let mut header = Header::new_gnu();
         header.set_size(content.len() as u64);
         header.set_mode(0o644);
-        self.0.append_data(&mut header, path, content).await?;
+        self.0.append_data(&mut header, path, content)?;
         Ok(self)
     }
 
-    async fn json(self, path: &str, content: &Value) -> Result<Self> {
-        self.file(path, content.to_string().as_bytes()).await
+    fn json(self, path: &str, content: &Value) -> Result<Self> {
+        self.file(path, content.to_string().as_bytes())
     }
 
-    async fn symlink(mut self, path: &str, target: &str) -> Result<Self> {
+    fn symlink(mut self, path: &str, target: &str) -> Result<Self> {
         let mut header = Header::new_gnu();
         header.set_size(0);
         header.set_entry_type(EntryType::Symlink);
         header.set_link_name(target)?;
-        self.0
-            .append_data(&mut header, path, tokio::io::empty())
-            .await?;
+        self.0.append_data(&mut header, path, std::io::empty())?;
         Ok(self)
     }
 
     /// Add an OCI blob.
-    async fn blob(self, content: &[u8]) -> Result<Self> {
+    fn blob(self, content: &[u8]) -> Result<Self> {
         let path = format!("./blobs/sha256/{}", sha256(content).as_hex());
-        self.file(&path, content).await
+        self.file(&path, content)
     }
 
     async fn write(self) -> Result<TempFile> {
-        let content = self.0.into_inner().await?;
+        let content = self.0.into_inner()?;
         let mut file = TempFile::new().await?;
         file.write_all(&content).await?;
         file.sync_all().await?;
@@ -112,12 +110,9 @@ async fn crane_pull() -> Result<()> {
     let config = docker_config(&[b"base", b"app", b"base"]);
     let digest = sha256(config.to_string().as_bytes());
     let archive = TestArchive::new()
-        .json(&digest.to_string(), &config)
-        .await?
-        .file(&path(&base), &base)
-        .await?
-        .file(&path(&app), &app)
-        .await?
+        .json(&digest.to_string(), &config)?
+        .file(&path(&base), &base)?
+        .file(&path(&app), &app)?
         .json(
             "manifest.json",
             &json!([{
@@ -125,8 +120,7 @@ async fn crane_pull() -> Result<()> {
                 "RepoTags": ["alpine:3.20"],
                 "Layers": [path(&base), path(&app), path(&base)],
             }]),
-        )
-        .await?
+        )?
         .write()
         .await?;
 
@@ -149,14 +143,10 @@ async fn crane_pull() -> Result<()> {
 #[tokio::test]
 async fn docker_save_legacy() -> Result<()> {
     let archive = TestArchive::new()
-        .json("config.json", &docker_config(&[b"base", b"app", b"base"]))
-        .await?
-        .file("1/layer.tar", b"base")
-        .await?
-        .file("2/layer.tar", b"app")
-        .await?
-        .symlink("3/layer.tar", "../1/layer.tar")
-        .await?
+        .json("config.json", &docker_config(&[b"base", b"app", b"base"]))?
+        .file("1/layer.tar", b"base")?
+        .file("2/layer.tar", b"app")?
+        .symlink("3/layer.tar", "../1/layer.tar")?
         .json(
             "manifest.json",
             &json!([{
@@ -164,8 +154,7 @@ async fn docker_save_legacy() -> Result<()> {
                 "RepoTags": ["alpine:3.20"],
                 "Layers": ["1/layer.tar", "2/layer.tar", "3/layer.tar"],
             }]),
-        )
-        .await?
+        )?
         .write()
         .await?;
 
@@ -178,13 +167,11 @@ async fn docker_save_legacy() -> Result<()> {
 #[tokio::test]
 async fn docker_archive_missing_layer() -> Result<()> {
     let archive = TestArchive::new()
-        .json("config.json", &docker_config(&[b"base"]))
-        .await?
+        .json("config.json", &docker_config(&[b"base"]))?
         .json(
             "manifest.json",
             &json!([{ "Config": "config.json", "RepoTags": [], "Layers": ["base.tar.gz"] }]),
-        )
-        .await?
+        )?
         .write()
         .await?;
 
@@ -224,19 +211,15 @@ async fn multi_platform(platforms: &[&str], missing: &[&str]) -> Result<TempFile
     for platform in platforms {
         let manifest = oci_manifest(platform.as_bytes()).to_string();
         archive = archive
-            .blob(manifest.as_bytes())
-            .await?
-            .blob(platform.as_bytes())
-            .await?;
+            .blob(manifest.as_bytes())?
+            .blob(platform.as_bytes())?;
     }
     archive
-        .blob(index.as_bytes())
-        .await?
+        .blob(index.as_bytes())?
         .json(
             "./index.json",
             &json!({ "manifests": [{ "digest": sha256(index.as_bytes()) }] }),
-        )
-        .await?
+        )?
         .write()
         .await
 }

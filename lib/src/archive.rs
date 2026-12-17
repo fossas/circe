@@ -9,6 +9,7 @@
 
 use std::{
     collections::HashMap,
+    io::Read,
     path::{Component, Path, PathBuf},
 };
 
@@ -16,16 +17,16 @@ use color_eyre::{
     eyre::{ensure, eyre, Context, OptionExt, Result},
     Section, SectionExt,
 };
-use futures_lite::StreamExt;
 use serde::{de::DeserializeOwned, Deserialize};
 use sha2::{Digest as _, Sha256};
-use tokio::io::AsyncReadExt;
-use tokio_tar::Archive;
+use tar::Archive;
 use tracing::{debug, warn};
 
 use crate::{
-    cio::file_digest, ext::PriorityFind, registry::platform_priority, Digest, Layer,
-    LayerMediaType, LayerMediaTypeFlag, Platform,
+    cio::{file_digest, read_tar_file},
+    ext::PriorityFind,
+    registry::platform_priority,
+    Digest, Layer, LayerMediaType, LayerMediaTypeFlag, Platform,
 };
 
 /// JSON files larger than this are not considered when searching for image metadata.
@@ -204,14 +205,12 @@ impl File {
 
 impl Contents {
     async fn read(tarball: &Path) -> Result<Self> {
-        let archive = tokio::fs::File::open(tarball)
-            .await
-            .context("open docker tarball")?;
-        let mut archive = Archive::new(archive);
-        let mut archive = archive.entries().context("read entries")?;
+        read_tar_file(tarball, Self::from_archive).await
+    }
 
+    fn from_archive(mut archive: Archive<impl Read>) -> Result<Self> {
         let mut entries = Vec::new();
-        while let Some(entry) = archive.next().await {
+        for entry in archive.entries().context("read entries")? {
             let mut entry = entry.context("read tarball entry")?;
             let path = entry.path().context("read entry path")?.to_path_buf();
             let Some(path) = normalize(&path) else {
@@ -239,12 +238,12 @@ impl Contents {
                 continue;
             }
 
-            let size = entry.effective_size();
+            let size = entry.size();
             let mut content = Vec::new();
-            (&mut entry)
+            entry
+                .by_ref()
                 .take(4)
                 .read_to_end(&mut content)
-                .await
                 .context("read start of entry")?;
             let media_type = sniff_compression(&content);
             let is_json = content
@@ -252,10 +251,7 @@ impl Contents {
                 .find(|b| !b.is_ascii_whitespace())
                 .is_some_and(|b| matches!(b, b'{' | b'['));
             let json = if is_json && size <= MAX_JSON_SIZE {
-                entry
-                    .read_to_end(&mut content)
-                    .await
-                    .context("read entry")?;
+                entry.read_to_end(&mut content).context("read entry")?;
                 Some(content)
             } else {
                 None
