@@ -1,0 +1,4 @@
+disallowed-methods = [
+  { path = "tar::Archive::new", reason = "the `tar` crate blocks the async worker thread; use `read_tar` or `read_tar_file` in `lib/src/cio.rs`" },
+  { path = "tar::Builder::new", reason = "the `tar` crate blocks the async worker thread; write to the builder on a blocking thread, as `bin/src/reexport.rs` does" },
+]

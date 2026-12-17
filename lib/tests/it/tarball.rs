@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct TestArchive(Builder<Vec<u8>>);
 
 impl TestArchive {
+    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
     fn new() -> Self {
         Self(Builder::new(Vec::new()))
     }

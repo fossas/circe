@@ -165,6 +165,10 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
     // I think this is worth the cost unless it demonstrates to the contrary..
     let digest = registry.digest().await.context("get image digest")?;
     let tarball = TempFile::new().await.context("create tarball")?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "only `append` and `run_blocking` use the builder"
+    )]
     let mut builder = File::create(tarball.file_path())
         .map(Builder::new)
         .context("open tarball")?;
