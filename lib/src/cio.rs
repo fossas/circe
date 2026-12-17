@@ -50,6 +50,10 @@ macro_rules! unwrap_warn {
 /// The `tar` crate is synchronous, so `work` runs on a blocking thread and the stream is read here
 /// and sent to it in chunks. If this future is dropped, the next read in `work` returns an error,
 /// so a stalled download doesn't keep the thread.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the archive is read on a blocking thread"
+)]
 async fn read_tar<T: Send + 'static>(
     mut stream: impl Stream<Item = Chunk> + Unpin,
     work: impl FnOnce(Archive<ChunkReader>) -> Result<T> + Send + 'static,
@@ -78,6 +82,10 @@ async fn read_tar<T: Send + 'static>(
 }
 
 /// Read a tar archive from a file on disk.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the archive is read on a blocking thread"
+)]
 pub async fn read_tar_file<T: Send + 'static>(
     path: &Path,
     work: impl FnOnce(Archive<std::fs::File>) -> Result<T> + Send + 'static,
@@ -606,6 +614,7 @@ mod tests {
         Symlink(&'static str),
     }
 
+    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
     fn layer(nodes: &[(&str, Node)]) -> Vec<u8> {
         let mut builder = Builder::new(Vec::new());
         for (path, node) in nodes {
