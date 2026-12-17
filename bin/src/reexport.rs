@@ -9,9 +9,13 @@ use clap::Parser;
 use color_eyre::eyre::{bail, Context, Result};
 use derive_more::Debug;
 use pluralizer::pluralize;
-use std::{path::PathBuf, str::FromStr};
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 use tap::Pipe;
-use tokio_tar::Builder;
+use tar::Builder;
 use tracing::{debug, info, warn};
 
 use crate::{extract::Target, try_strategies, Outcome};
@@ -142,14 +146,16 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
     // - https://github.com/fossas/fossa-cli/blob/65046d8b1935a2693e6f30869afbc2efb868352e/src/Container/Tarball.hs#L74
     //
     // It's a lot less error prone to use the disk as working state for the tarball we create:
-    // the `tokio-tar` library automatically creates a lot of metadata for us if it can use an on-disk artifact
+    // the `tar` library automatically creates a lot of metadata for us if it can use an on-disk artifact
     // which we'd otherwise be stuck recreating.
     //
     // While this comes at the cost of a little more IO (we're indirecting through the disk)
     // I think this is worth the cost unless it demonstrates to the contrary..
     let digest = registry.digest().await.context("get image digest")?;
     let tarball = TempFile::new().await.context("create tarball")?;
-    let mut tarball = Builder::new(tarball);
+    let mut builder = File::create(tarball.file_path())
+        .map(Builder::new)
+        .context("open tarball")?;
     let mut written = Vec::new();
 
     for (layer, sequence) in layers.into_iter().zip(1usize..) {
@@ -164,10 +170,13 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
             continue;
         };
 
-        tarball
-            .append_path_with_name(layer_tarball.file_path(), layer.digest.tarball_filename())
-            .await
-            .context("add layer to tarball")?;
+        builder = append(
+            builder,
+            layer_tarball.file_path(),
+            layer.digest.tarball_filename(),
+        )
+        .await
+        .context("add layer to tarball")?;
 
         info!(layer = %layer, %sequence, filename = %layer.digest.tarball_filename(), "added layer to tarball");
         written.push(layer.digest.clone());
@@ -182,8 +191,7 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
         .write_tempfile()
         .await
         .context("write manifest")?;
-    tarball
-        .append_path_with_name(manifest.file_path(), Manifest::filename())
+    builder = append(builder, manifest.file_path(), Manifest::filename())
         .await
         .context("add manifest to tarball")?;
     info!(filename = %Manifest::filename().display(), manifest = %manifest_content, "added manifest to tarball");
@@ -192,18 +200,43 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
         .write_tempfile()
         .await
         .context("write image")?;
-    tarball
-        .append_path_with_name(image.file_path(), Image::filename(&digest))
+    builder = append(builder, image.file_path(), Image::filename(&digest))
         .await
         .context("add image to tarball")?;
     info!(filename = %Image::filename(&digest).display(), image = %image_content, "added image to tarball");
 
-    let tarball = tarball.into_inner().await.context("finish tarball")?;
-    tarball.sync_all().await.context("sync tarball")?;
+    run_blocking(move || {
+        let file = builder.into_inner().context("finish tarball")?;
+        file.sync_all().context("sync tarball")
+    })
+    .await?;
     tokio::fs::copy(tarball.file_path(), &opts.output)
         .await
         .context("copy tarball to destination")?;
     info!(filename = %opts.output, "copied final tarball to destination");
 
     Ok(())
+}
+
+/// Add a file to the tarball.
+async fn append(
+    mut builder: Builder<File>,
+    path: &Path,
+    name: impl AsRef<Path>,
+) -> Result<Builder<File>> {
+    let (path, name) = (path.to_owned(), name.as_ref().to_owned());
+    run_blocking(move || {
+        builder.append_path_with_name(path, name)?;
+        Ok(builder)
+    })
+    .await
+}
+
+/// The `tar` crate is synchronous, so everything that reads or writes a tarball runs on a blocking thread.
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .context("join blocking task")?
 }

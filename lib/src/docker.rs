@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    io::BufReader,
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
@@ -7,8 +8,8 @@ use std::{
 
 use crate::{
     cio::{
-        self, apply_tarball, collect_json, collect_tmp, enumerate_tarball, extract_file,
-        extract_json, file_digest, peel_layer,
+        self, apply_tarball, collect_tmp, enumerate_tarball, extract_file, extract_json,
+        file_digest, peel_layer,
     },
     homedir,
     transform::Chunk,
@@ -19,16 +20,14 @@ use base64::Engine;
 use bollard::Docker;
 use bytes::Bytes;
 use color_eyre::{
-    eyre::{eyre, Context, Error, OptionExt, Result},
+    eyre::{eyre, Context, OptionExt, Result},
     Section, SectionExt,
 };
 use derive_more::Debug;
 use futures_lite::{Stream, StreamExt};
 use serde::Deserialize;
 use tap::{Pipe, TapFallible};
-use tokio::{fs::File, io::AsyncWriteExt};
-use tokio_tar::{Archive, Entry};
-use tokio_util::io::ReaderStream;
+use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
 impl Authentication {
@@ -494,31 +493,22 @@ impl DockerManifest {
     /// inside the tarball for valid manifests.
     // #[tracing::instrument]
     async fn peel(tarball: &Path) -> Result<Vec<DockerManifest>> {
-        let archive = tokio::fs::File::open(tarball)
-            .await
-            .context("open docker tarball")?;
-
-        let mut archive = Archive::new(archive);
-        archive.entries().context("read entries")?.then(
-            async |entry: Result<Entry<Archive<File>>, std::io::Error>| -> Result<Option<DockerManifest>> {
+        cio::read_tar_file(tarball, |mut archive| {
+            let mut manifests = Vec::new();
+            for entry in archive.entries().context("read entries")? {
                 let entry = entry.context("read tarball entry")?;
                 let path = entry.path().context("read entry path")?.to_path_buf();
                 info!(?path, "evaluate for manifest");
 
                 // If there's a parse error, it just means
                 // the file wasn't an OCI manifest file.
-                let stream = ReaderStream::new(entry);
-                match collect_json(stream).await {
-                    Ok(manifest) => Ok(Some(manifest)),
-                    Err(err) => {
-                        debug!(?path, ?err, "error parsing manifest");
-                        Ok(None)
-                    },
+                match serde_json::from_reader(BufReader::new(entry)) {
+                    Ok(manifest) => manifests.push(manifest),
+                    Err(err) => debug!(?path, ?err, "error parsing manifest"),
                 }
-            },
-        )
-        .filter_map(|manifest| manifest.transpose())
-        .try_collect::<_, Error, Vec<_>>()
+            }
+            Ok(manifests)
+        })
         .await
         .context("search archive for manifests")
     }
