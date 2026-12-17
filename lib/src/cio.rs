@@ -272,6 +272,7 @@ pub async fn extract_file(
     closure: impl Fn(&Path) -> bool + Send + 'static,
 ) -> Result<Option<impl Stream<Item = Chunk>>> {
     let found = read_tar_file(tarball, move |mut archive| {
+        let mut found = None;
         for entry in archive.entries().context("read entries")? {
             let entry = entry.context("read entry")?;
             let path = entry.path().context("read entry path")?;
@@ -285,20 +286,19 @@ pub async fn extract_file(
             }
 
             debug!(?path, "extracting file");
-            return Ok(Some((entry.raw_file_position(), entry.size())));
+            found = Some((entry.raw_file_position(), entry.size()));
+            break;
         }
-        Ok(None)
+        Ok(found.map(|(offset, size)| (archive.into_inner(), offset, size)))
     })
     .await?;
-    let Some((offset, size)) = found else {
+    let Some((file, offset, size)) = found else {
         return Ok(None);
     };
 
     // The file is stored uncompressed at a known offset, so it can be streamed with async reads
     // instead of keeping a blocking thread until the caller has read all of it.
-    let mut file = tokio::fs::File::open(tarball)
-        .await
-        .context("open docker tarball")?;
+    let mut file = tokio::fs::File::from_std(file);
     let len = file.metadata().await.context("read tarball size")?.len();
     if offset.checked_add(size).is_none_or(|end| end > len) {
         bail!("tarball is truncated: {}", tarball.display());
@@ -329,6 +329,10 @@ fn apply_archive(
     mut archive: Archive<impl Read>,
     output: &Path,
 ) -> Result<()> {
+    // `tar` ignores the umask, so without this a file that is writable by everyone in the image
+    // would also be writable by every user on this machine.
+    archive.set_mask(0o022);
+
     // Future improvement: the OCI spec guarantees that paths will not repeat within the same layer,
     // so we could concurrently read files and apply them to disk.
     // The overall archive is streaming so we'd need to buffer the entries,
@@ -661,6 +665,26 @@ mod tests {
         for link in ["bin/sh", "bin/link"] {
             let target = tokio::fs::read_link(output.dir_path().join(link)).await?;
             assert_eq!(target, Path::new("new"), "{link} points to new target");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unpacked_files_are_only_writable_by_owner() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let output = async_tempfile::TempDir::new().await?;
+        let content = layer(&[
+            ("tmp", Node::Dir(0o777)),
+            ("tmp/script", Node::File(0o777, "content")),
+        ]);
+
+        apply(&content, output.dir_path()).await?;
+
+        for path in ["tmp", "tmp/script"] {
+            let metadata = tokio::fs::metadata(output.dir_path().join(path)).await?;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o755, "{path}");
         }
         Ok(())
     }
