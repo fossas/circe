@@ -419,7 +419,7 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
 
     // `tar` sets the modification time after the permissions,
     // which fails for a directory that the owner can't read.
-    if kind.is_dir() && entry.header().mode()? & 0o400 == 0 {
+    if kind.is_dir() && entry.header().mode().is_ok_and(|mode| mode & 0o400 == 0) {
         entry.set_preserve_mtime(false);
     }
 
@@ -429,7 +429,8 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
     {
         use std::os::unix::fs::PermissionsExt;
 
-        if unpacked && (kind.is_dir() || kind.is_file()) {
+        let is_file = kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse();
+        if unpacked && (kind.is_dir() || is_file) {
             let path = output.join(strip_root(entry.path()?));
             let mut permissions = std::fs::symlink_metadata(&path)?.permissions();
             let owner = if kind.is_dir() { 0o700 } else { 0o600 };
@@ -710,6 +711,33 @@ mod tests {
         apply(&content, output.dir_path()).await?;
 
         let file = output.dir_path().join("store/pkg/file");
+        assert_eq!(tokio::fs::read_to_string(file).await?, "content");
+        Ok(())
+    }
+
+    /// `tar` unpacks contiguous files as regular files, and ignores modes that it can't parse.
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
+    async fn unpacks_unusual_entries() -> Result<()> {
+        let mut builder = Builder::new(Vec::new());
+
+        let mut dir = Header::new_gnu();
+        dir.set_entry_type(EntryType::Directory);
+        dir.set_size(0);
+        dir.as_old_mut().mode = *b"invalid\0";
+        builder.append_data(&mut dir, "dir", std::io::empty())?;
+
+        let mut file = Header::new_gnu();
+        file.set_entry_type(EntryType::Continuous);
+        file.set_size(7);
+        file.set_mode(0o000);
+        builder.append_data(&mut file, "contiguous", b"content".as_slice())?;
+
+        let output = async_tempfile::TempDir::new().await?;
+        apply(&builder.into_inner()?, output.dir_path()).await?;
+
+        assert!(output.dir_path().join("dir").is_dir());
+        let file = output.dir_path().join("contiguous");
         assert_eq!(tokio::fs::read_to_string(file).await?, "content");
         Ok(())
     }
