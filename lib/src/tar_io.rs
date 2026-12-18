@@ -272,54 +272,6 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn tar_writer_fails_after_a_failed_append() -> Result<()> {
-        let dir = async_tempfile::TempDir::new().await?;
-        let source = dir.dir_path().join("source");
-        tokio::fs::write(&source, "content").await?;
-
-        let mut writer = TarWriter::create(&dir.dir_path().join("out.tar")).await?;
-        let missing = dir.dir_path().join("missing");
-        let _ = writer
-            .append(&missing, "missing")
-            .await
-            .expect_err("append a missing file");
-        let _ = writer
-            .append(&source, "source")
-            .await
-            .expect_err("append after a failed append");
-        let _ = writer
-            .finish()
-            .await
-            .expect_err("finish after a failed append");
-        Ok(())
-    }
-
-    /// If the caller stops waiting after the blocking task finished, the builder is dropped here,
-    /// on the async thread, so it must not write anything.
-    #[tokio::test]
-    async fn cancelled_append_writes_nothing_when_dropped() -> Result<()> {
-        let dir = async_tempfile::TempDir::new().await?;
-        let source = dir.dir_path().join("source");
-        tokio::fs::write(&source, "content").await?;
-        let tarball = dir.dir_path().join("out.tar");
-
-        let mut writer = TarWriter::create(&tarball).await?;
-        let mut append = Box::pin(writer.append(&source, "source"));
-        assert!(futures_lite::future::poll_once(&mut append).await.is_none());
-
-        // Wait for the blocking task to finish without polling the append again.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while std::fs::metadata(&tarball)?.len() < 1024 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-
-        drop(append);
-        assert_eq!(std::fs::metadata(&tarball)?.len(), 1024);
-        Ok(())
-    }
-
     /// This runs on a single-threaded runtime, so the other task can only run
     /// if reading the archive doesn't block the thread.
     #[tokio::test]

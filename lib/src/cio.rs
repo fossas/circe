@@ -621,66 +621,26 @@ mod tests {
         Ok(())
     }
 
-    /// Layers built with `tar -c .` start with a `./` entry, which unpacks to the output directory.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn current_directory_entry_leaves_output_alone() -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        let output = async_tempfile::TempDir::new().await?;
-        let permissions = std::fs::Permissions::from_mode(0o775);
-        tokio::fs::set_permissions(output.dir_path(), permissions).await?;
-
-        apply(&layer(&[("./", Node::Dir(0o755))]), output.dir_path()).await?;
-
-        let metadata = tokio::fs::metadata(output.dir_path()).await?;
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o775);
-        Ok(())
-    }
-
-    /// A PAX global header is returned as an entry, but `tar` creates nothing for it.
-    #[tokio::test]
-    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
-    async fn pax_global_header_unpacks_without_error() -> Result<()> {
-        let mut builder = Builder::new(Vec::new());
-        let mut header = Header::new_ustar();
-        header.set_entry_type(EntryType::XGlobalHeader);
-        header.set_size(0);
-        builder.append_data(&mut header, "pax_global_header", std::io::empty())?;
-        let content = builder.into_inner()?;
-
-        let output = async_tempfile::TempDir::new().await?;
-        let dir = output.dir_path().to_owned();
-        read_tar(chunks(&content), move |mut archive| {
-            for entry in archive.entries()? {
-                unpack_entry(&mut entry?, &dir).context("unpack entry")?;
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    #[tokio::test]
-    async fn unpacks_files_inside_read_only_directories() -> Result<()> {
-        let output = async_tempfile::TempDir::new().await?;
-        let content = layer(&[
-            ("store", Node::Dir(0o555)),
-            ("store/pkg", Node::Dir(0o000)),
-            ("store/pkg/file", Node::File(0o000, "content")),
-        ]);
-
-        apply(&content, output.dir_path()).await?;
-
-        let file = output.dir_path().join("store/pkg/file");
-        assert_eq!(tokio::fs::read_to_string(file).await?, "content");
-        Ok(())
-    }
-
-    /// `tar` unpacks contiguous files as regular files, and ignores modes that it can't parse.
+    /// Entries that `tar` handles in unusual ways:
+    /// - A PAX global header is returned as an entry, but creates nothing.
+    /// - Layers built with `tar -c .` start with `./`, which unpacks to the output directory itself.
+    /// - A mode that can't be parsed is ignored.
+    /// - A contiguous file is unpacked as a regular file.
     #[tokio::test]
     #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
     async fn unpacks_unusual_entries() -> Result<()> {
         let mut builder = Builder::new(Vec::new());
+
+        let mut global = Header::new_ustar();
+        global.set_entry_type(EntryType::XGlobalHeader);
+        global.set_size(0);
+        builder.append_data(&mut global, "pax_global_header", std::io::empty())?;
+
+        let mut current = Header::new_gnu();
+        current.set_entry_type(EntryType::Directory);
+        current.set_size(0);
+        current.set_mode(0o755);
+        builder.append_data(&mut current, "./", std::io::empty())?;
 
         let mut dir = Header::new_gnu();
         dir.set_entry_type(EntryType::Directory);
@@ -695,10 +655,53 @@ mod tests {
         builder.append_data(&mut file, "contiguous", b"content".as_slice())?;
 
         let output = async_tempfile::TempDir::new().await?;
-        apply(&builder.into_inner()?, output.dir_path()).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::Permissions::from_mode(0o775);
+            tokio::fs::set_permissions(output.dir_path(), permissions).await?;
+        }
+
+        // `apply` only logs an entry that fails, so unpack each one here and fail the test instead.
+        let dir_path = output.dir_path().to_owned();
+        read_tar(chunks(&builder.into_inner()?), move |mut archive| {
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let path = entry.path()?.into_owned();
+                unpack_entry(&mut entry, &dir_path).with_context(|| format!("unpack {path:?}"))?;
+            }
+            Ok(())
+        })
+        .await?;
 
         assert!(output.dir_path().join("dir").is_dir());
         let file = output.dir_path().join("contiguous");
+        assert_eq!(tokio::fs::read_to_string(file).await?, "content");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = tokio::fs::metadata(output.dir_path()).await?;
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o775,
+                "output directory"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unpacks_files_inside_read_only_directories() -> Result<()> {
+        let output = async_tempfile::TempDir::new().await?;
+        let content = layer(&[
+            ("store", Node::Dir(0o555)),
+            ("store/pkg", Node::Dir(0o000)),
+            ("store/pkg/file", Node::File(0o000, "content")),
+        ]);
+
+        apply(&content, output.dir_path()).await?;
+
+        let file = output.dir_path().join("store/pkg/file");
         assert_eq!(tokio::fs::read_to_string(file).await?, "content");
         Ok(())
     }
