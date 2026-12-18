@@ -16,7 +16,7 @@ use std::{
 };
 use tap::Pipe;
 use tar::Builder;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, warn, Span};
 
 use crate::{extract::Target, try_strategies, Outcome};
 
@@ -237,10 +237,12 @@ async fn append(
 }
 
 /// The `tar` crate is synchronous, so everything that reads or writes a tarball runs on a blocking thread.
+/// `work` runs inside the current span, so its log lines keep the reexport context.
 async fn run_blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(work)
+    let span = Span::current();
+    tokio::task::spawn_blocking(move || span.in_scope(work))
         .await
         .context("join blocking task")?
 }
