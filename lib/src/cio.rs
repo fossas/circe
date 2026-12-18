@@ -136,10 +136,13 @@ impl TarWriter {
 
     /// Add the file at `path` to the archive as `name`.
     ///
-    /// If this fails, the archive may end partway through an entry,
+    /// If this fails or is cancelled, the archive may end partway through an entry,
     /// so every later call to this writer fails too.
     pub async fn append(&mut self, path: &Path, name: impl AsRef<Path>) -> Result<()> {
-        let mut builder = self.0.take().ok_or_eyre("an earlier write failed")?;
+        let mut builder = self
+            .0
+            .take()
+            .ok_or_eyre("an earlier write failed or was cancelled")?;
         let (path, name) = (path.to_owned(), name.as_ref().to_owned());
         let mut builder = run_blocking(move || {
             let appended = builder.append_path_with_name(path, name);
@@ -158,7 +161,10 @@ impl TarWriter {
 
     /// Write the end-of-archive marker and flush the file to disk.
     pub async fn finish(mut self) -> Result<()> {
-        let builder = self.0.take().ok_or_eyre("an earlier write failed")?;
+        let builder = self
+            .0
+            .take()
+            .ok_or_eyre("an earlier write failed or was cancelled")?;
         run_blocking(move || {
             let tar = builder.into_inner().context("finish tarball")?;
             tar.file.sync_all().context("sync tarball")
@@ -532,16 +538,21 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
         // This runs even if unpacking failed, because `tar` may have created some of them first.
         for dir in created_parents {
             if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
-                restrict_permissions(&dir, 0)?;
+                let restricted = restrict_permissions(&dir, 0);
+                if unpacked.is_ok() {
+                    restricted?;
+                }
             }
         }
 
         // If unpacking failed partway, `tar` may have created the file without setting its mode.
         // It may also have failed before checking that the path is inside `output`.
-        let restrict = match &unpacked {
-            Ok(unpacked) => *unpacked,
-            Err(_) => is_inside(output, &path),
-        };
+        // An entry such as `./` unpacks to `output` itself, and `tar` leaves it alone.
+        let restrict = path != output
+            && match &unpacked {
+                Ok(unpacked) => *unpacked,
+                Err(_) => is_inside(output, &path),
+            };
 
         // A hard link is another name for a file that was already unpacked, and that file may also
         // have names outside `output`, so its permissions are left alone.
@@ -942,6 +953,23 @@ mod tests {
 
         let metadata = tokio::fs::metadata(output.dir_path().join("a")).await?;
         assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+        Ok(())
+    }
+
+    /// Layers built with `tar -c .` start with a `./` entry, which unpacks to the output directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn current_directory_entry_leaves_output_alone() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let output = async_tempfile::TempDir::new().await?;
+        let permissions = std::fs::Permissions::from_mode(0o775);
+        tokio::fs::set_permissions(output.dir_path(), permissions).await?;
+
+        apply(&layer(&[("./", Node::Dir(0o755))]), output.dir_path()).await?;
+
+        let metadata = tokio::fs::metadata(output.dir_path()).await?;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o775);
         Ok(())
     }
 
