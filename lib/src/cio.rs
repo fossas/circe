@@ -456,11 +456,18 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let is_file = kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse();
-        if unpacked && (kind.is_dir() || is_file) {
+        // Check what `tar` created instead of the entry type, because they can differ:
+        // `tar` creates a regular file for device files, FIFOs and unknown types,
+        // and a directory for an old-style entry whose path ends in `/`.
+        if unpacked {
             let path = output.join(strip_root(entry.path()?));
-            let mut permissions = std::fs::symlink_metadata(&path)?.permissions();
-            let owner = if kind.is_dir() { 0o700 } else { 0o600 };
+            let metadata = std::fs::symlink_metadata(&path)?;
+            let owner = match metadata.file_type() {
+                kind if kind.is_dir() => 0o700,
+                kind if kind.is_file() => 0o600,
+                _ => 0,
+            };
+            let mut permissions = metadata.permissions();
             if permissions.mode() & owner != owner {
                 permissions.set_mode(permissions.mode() | owner);
                 std::fs::set_permissions(&path, permissions)?;
@@ -766,6 +773,59 @@ mod tests {
         assert!(output.dir_path().join("dir").is_dir());
         let file = output.dir_path().join("contiguous");
         assert_eq!(tokio::fs::read_to_string(file).await?, "content");
+        Ok(())
+    }
+
+    /// `tar` creates regular files for device files and unknown types, and a directory for an
+    /// old-style entry whose path ends in `/`. The owner can read and write all of them.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
+    async fn owner_can_use_entries_unpacked_as_another_type() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut builder = Builder::new(Vec::new());
+        for (path, kind) in [
+            ("device", EntryType::Char),
+            ("unknown", EntryType::new(b'Z')),
+        ] {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(7);
+            header.set_mode(0o000);
+            builder.append_data(&mut header, path, b"content".as_slice())?;
+        }
+
+        // `set_path` removes the trailing `/`, so this writes the name directly.
+        let mut dir = Header::new_old();
+        dir.as_old_mut().name[..4].copy_from_slice(b"old/");
+        dir.set_entry_type(EntryType::Regular);
+        dir.set_size(0);
+        dir.set_mode(0o000);
+        dir.set_cksum();
+        builder.append(&dir, std::io::empty())?;
+
+        let mut file = Header::new_gnu();
+        file.set_size(7);
+        file.set_mode(0o644);
+        builder.append_data(&mut file, "old/file", b"content".as_slice())?;
+
+        let output = async_tempfile::TempDir::new().await?;
+        apply(&builder.into_inner()?, output.dir_path()).await?;
+
+        for path in ["device", "unknown", "old/file"] {
+            let path = output.dir_path().join(path);
+            assert_eq!(
+                tokio::fs::read_to_string(&path).await?,
+                "content",
+                "{path:?}"
+            );
+        }
+        let mode = tokio::fs::metadata(output.dir_path().join("old"))
+            .await?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o700, 0o700, "owner can use old/");
         Ok(())
     }
 
