@@ -432,18 +432,26 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
         // Check what `tar` created instead of the entry type, because they can differ:
         // `tar` creates a regular file for device files, FIFOs and unknown types,
         // and a directory for an old-style entry whose path ends in `/`.
-        if unpacked {
+        // A hard link is another name for a file that was already unpacked, and that file may also
+        // have names outside `output`, so its permissions are left alone.
+        if unpacked && !kind.is_hard_link() {
             let path = output.join(strip_root(entry.path()?));
             let metadata = std::fs::symlink_metadata(&path)?;
             let owner = match metadata.file_type() {
-                kind if kind.is_dir() => 0o700,
-                kind if kind.is_file() => 0o600,
-                _ => 0,
+                kind if kind.is_dir() => Some(0o700),
+                kind if kind.is_file() => Some(0o600),
+                _ => None,
             };
-            let mut permissions = metadata.permissions();
-            if permissions.mode() & owner != owner {
-                permissions.set_mode(permissions.mode() | owner);
-                std::fs::set_permissions(&path, permissions)?;
+
+            // `tar` doesn't set permissions when the mode in the header can't be parsed,
+            // so this also removes write access for other users, as the archive's mask does.
+            if let Some(owner) = owner {
+                let mut permissions = metadata.permissions();
+                let mode = (permissions.mode() | owner) & !0o022;
+                if permissions.mode() != mode {
+                    permissions.set_mode(mode);
+                    std::fs::set_permissions(&path, permissions)?;
+                }
             }
         }
     }
@@ -799,6 +807,33 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o700, 0o700, "owner can use old/");
+        Ok(())
+    }
+
+    /// A hard link added by a layer doesn't change the permissions of the file it links to.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
+    async fn hard_link_keeps_target_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outside = async_tempfile::TempDir::new().await?;
+        let target = outside.dir_path().join("target");
+        tokio::fs::write(&target, "content").await?;
+        tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).await?;
+
+        let output = async_tempfile::TempDir::new().await?;
+        tokio::fs::hard_link(&target, output.dir_path().join("existing")).await?;
+
+        let mut builder = Builder::new(Vec::new());
+        let mut link = Header::new_gnu();
+        link.set_entry_type(EntryType::Link);
+        link.set_size(0);
+        builder.append_link(&mut link, "copy", "existing")?;
+        apply(&builder.into_inner()?, output.dir_path()).await?;
+
+        let mode = tokio::fs::metadata(&target).await?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o444, "target unchanged");
         Ok(())
     }
 
