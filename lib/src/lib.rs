@@ -34,9 +34,10 @@ mod ext;
 pub mod extract;
 pub mod fossacli;
 pub mod registry;
+mod tar_io;
 pub mod transform;
 
-pub use cio::TarWriter;
+pub use tar_io::TarWriter;
 
 /// Users can set this environment variable to specify the OCI base.
 /// If not set, the default is [`OCI_DEFAULT_BASE`].

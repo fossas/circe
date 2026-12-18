@@ -493,7 +493,7 @@ impl DockerManifest {
     /// inside the tarball for valid manifests.
     // #[tracing::instrument]
     async fn peel(tarball: &Path) -> Result<Vec<DockerManifest>> {
-        cio::read_tar_file(tarball, |mut archive| {
+        crate::tar_io::read_tar_file(tarball, |mut archive| {
             let mut manifests = Vec::new();
             for entry in archive.entries().context("read entries")? {
                 let entry = entry.context("read tarball entry")?;

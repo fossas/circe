@@ -27,7 +27,7 @@ cargo nextest run --package circe_lib path::to::module
 - **Types**: Prefer Builder pattern, derive common traits, use strong types
 - **Documentation**: Comments explain "why" not "what", use proper sentences. Avoid redundant comments that merely describe what code does - good code should be self-explanatory
 - **Organization**: Modular approach, named module files (not mod.rs)
-- **Tar archives**: The `tar` crate is synchronous, so only use it on a blocking thread. Read archives with `read_tar` or `read_tar_file`, and write them with `TarWriter`, all in `lib/src/cio.rs`. Clippy rejects `tar::Archive::new` and `tar::Builder::new` anywhere else
+- **Tar archives**: The `tar` crate is synchronous, so only use it on a blocking thread. Read archives with `read_tar` or `read_tar_file`, and write them with `TarWriter`, all in `lib/src/tar_io.rs`. Clippy rejects `tar::Archive::new` and `tar::Builder::new` anywhere else
 - **Testing**: Add integration tests in tests/it/, use test_case macro
 - **Functional Style**: Avoid mutation, prefer functional patterns when possible
 - **Cargo**: Never edit Cargo.toml directly, use cargo edit commands
