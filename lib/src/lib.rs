@@ -36,6 +36,8 @@ pub mod fossacli;
 pub mod registry;
 pub mod transform;
 
+pub use cio::TarWriter;
+
 /// Users can set this environment variable to specify the OCI base.
 /// If not set, the default is [`OCI_DEFAULT_BASE`].
 pub const OCI_BASE_VAR: &str = "OCI_DEFAULT_BASE";

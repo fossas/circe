@@ -1,7 +1,7 @@
 //! Container file system operations.
 
 use std::{
-    io::{Read, SeekFrom},
+    io::{Read, SeekFrom, Write},
     path::{Path, PathBuf},
     pin::Pin,
 };
@@ -16,7 +16,7 @@ use futures_lite::{Stream, StreamExt};
 use os_str_bytes::OsStrBytesExt;
 use serde::de::DeserializeOwned;
 use tap::Pipe;
-use tar::{Archive, Entry};
+use tar::{Archive, Builder, Entry};
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
     sync::mpsc,
@@ -106,6 +106,89 @@ async fn run_blocking<T: Send + 'static>(
     tokio::task::spawn_blocking(move || span.in_scope(work))
         .await
         .context("join blocking task")?
+}
+
+/// Write a tar archive to a file on disk.
+///
+/// The `tar` crate is synchronous, so every write runs on a blocking thread.
+/// Call `finish` to complete the archive. If a `TarWriter` is dropped first, the file is left
+/// without its end-of-archive marker, and nothing is written on the async thread.
+pub struct TarWriter(Option<Builder<TarFile>>);
+
+impl TarWriter {
+    /// Create the file at `path`, replacing any file already there.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the builder is only written to on a blocking thread"
+    )]
+    pub async fn create(path: &Path) -> Result<Self> {
+        let path = path.to_owned();
+        run_blocking(move || {
+            let file = std::fs::File::create(path).context("create tarball")?;
+            let builder = Builder::new(TarFile {
+                file,
+                discard: false,
+            });
+            Ok(Self(Some(builder)))
+        })
+        .await
+    }
+
+    /// Add the file at `path` to the archive as `name`.
+    pub async fn append(&mut self, path: &Path, name: impl AsRef<Path>) -> Result<()> {
+        let mut builder = self.0.take().ok_or_eyre("an earlier write failed")?;
+        let (path, name) = (path.to_owned(), name.as_ref().to_owned());
+        let (builder, appended) = run_blocking(move || {
+            let appended = builder.append_path_with_name(path, name);
+            Ok((builder, appended))
+        })
+        .await?;
+        self.0 = Some(builder);
+        appended.context("append to tarball")
+    }
+
+    /// Write the end-of-archive marker and flush the file to disk.
+    pub async fn finish(mut self) -> Result<()> {
+        let builder = self.0.take().ok_or_eyre("an earlier write failed")?;
+        run_blocking(move || {
+            let tar = builder.into_inner().context("finish tarball")?;
+            tar.file.sync_all().context("sync tarball")
+        })
+        .await
+    }
+}
+
+impl Drop for TarWriter {
+    fn drop(&mut self) {
+        // Dropping a `tar::Builder` writes the end-of-archive marker.
+        // Discard it, so the drop doesn't write on the async thread.
+        if let Some(builder) = self.0.as_mut() {
+            builder.get_mut().discard = true;
+        }
+    }
+}
+
+/// The file a `TarWriter` writes to.
+/// Once `discard` is set, writes succeed without writing anything.
+struct TarFile {
+    file: std::fs::File,
+    discard: bool,
+}
+
+impl Write for TarFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.discard {
+            return Ok(buf.len());
+        }
+        self.file.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.discard {
+            return Ok(());
+        }
+        self.file.flush()
+    }
 }
 
 enum Message {
@@ -601,7 +684,7 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use simple_test_case::test_case;
-    use tar::{Builder, EntryType, Header};
+    use tar::{EntryType, Header};
 
     #[test]
     fn test_is_whiteout() {
@@ -873,6 +956,58 @@ mod tests {
         let _ = extract_file_buf(&tarball, |path| path == Path::new("b"))
             .await
             .expect_err("extract from truncated tarball");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tar_writer_writes_files_under_new_names() -> Result<()> {
+        let dir = async_tempfile::TempDir::new().await?;
+        let (first, second) = (dir.dir_path().join("first"), dir.dir_path().join("second"));
+        tokio::fs::write(&first, "one").await?;
+        tokio::fs::write(&second, "two").await?;
+        let tarball = dir.dir_path().join("out.tar");
+
+        let mut writer = TarWriter::create(&tarball).await?;
+        writer.append(&first, "a.txt").await?;
+        writer.append(&second, "nested/b.txt").await?;
+        writer.finish().await?;
+
+        let entries = read_tar_file(&tarball, |mut archive| {
+            let mut entries = Vec::new();
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let path = entry.path()?.into_owned();
+                let mut content = String::new();
+                entry.read_to_string(&mut content)?;
+                entries.push((path, content));
+            }
+            Ok(entries)
+        })
+        .await?;
+        assert_eq!(
+            entries,
+            vec![
+                (PathBuf::from("a.txt"), String::from("one")),
+                (PathBuf::from("nested/b.txt"), String::from("two")),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_tar_writer_leaves_out_the_end_marker() -> Result<()> {
+        let dir = async_tempfile::TempDir::new().await?;
+        let source = dir.dir_path().join("source");
+        tokio::fs::write(&source, "content").await?;
+        let tarball = dir.dir_path().join("out.tar");
+
+        let mut writer = TarWriter::create(&tarball).await?;
+        writer.append(&source, "source").await?;
+        drop(writer);
+
+        // One header block and one block of content, without the two empty blocks that end an archive.
+        let written = tokio::fs::metadata(&tarball).await?.len();
+        assert_eq!(written, 1024);
         Ok(())
     }
 

@@ -3,20 +3,15 @@ use circe_lib::{
     docker::{Daemon, Tarball},
     fossacli::{Image, Manifest, ManifestEntry, RootFs},
     registry::Registry,
-    Authentication, Digest, Reference, Source,
+    Authentication, Digest, Reference, Source, TarWriter,
 };
 use clap::Parser;
 use color_eyre::eyre::{bail, Context, Result};
 use derive_more::Debug;
 use pluralizer::pluralize;
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-    str::FromStr,
-};
+use std::{path::PathBuf, str::FromStr};
 use tap::Pipe;
-use tar::Builder;
-use tracing::{debug, info, warn, Span};
+use tracing::{debug, info, warn};
 
 use crate::{extract::Target, try_strategies, Outcome};
 
@@ -153,19 +148,8 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
     // I think this is worth the cost unless it demonstrates to the contrary..
     let digest = registry.digest().await.context("get image digest")?;
     let tarball = TempFile::new().await.context("create tarball")?;
-    // `Builder::new` is banned because the `tar` crate blocks the thread it runs on.
-    // It's allowed here because every write to `builder` goes through `append` or
-    // `run_blocking`, which run it on a blocking thread. Add any new write the same way.
-    //
-    // Two small blocking calls still run on the async thread: `File::create` opens the file,
-    // and if this function returns early with an error, dropping `builder` writes
-    // the 1 KiB end-of-archive marker.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "writes to `builder` run on a blocking thread"
-    )]
-    let mut builder = File::create(tarball.file_path())
-        .map(Builder::new)
+    let mut writer = TarWriter::create(tarball.file_path())
+        .await
         .context("open tarball")?;
     let mut written = Vec::new();
 
@@ -181,13 +165,10 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
             continue;
         };
 
-        builder = append(
-            builder,
-            layer_tarball.file_path(),
-            layer.digest.tarball_filename(),
-        )
-        .await
-        .context("add layer to tarball")?;
+        writer
+            .append(layer_tarball.file_path(), layer.digest.tarball_filename())
+            .await
+            .context("add layer to tarball")?;
 
         info!(layer = %layer, %sequence, filename = %layer.digest.tarball_filename(), "added layer to tarball");
         written.push(layer.digest.clone());
@@ -202,7 +183,8 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
         .write_tempfile()
         .await
         .context("write manifest")?;
-    builder = append(builder, manifest.file_path(), Manifest::filename())
+    writer
+        .append(manifest.file_path(), Manifest::filename())
         .await
         .context("add manifest to tarball")?;
     info!(filename = %Manifest::filename().display(), manifest = %manifest_content, "added manifest to tarball");
@@ -211,45 +193,17 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
         .write_tempfile()
         .await
         .context("write image")?;
-    builder = append(builder, image.file_path(), Image::filename(&digest))
+    writer
+        .append(image.file_path(), Image::filename(&digest))
         .await
         .context("add image to tarball")?;
     info!(filename = %Image::filename(&digest).display(), image = %image_content, "added image to tarball");
 
-    run_blocking(move || {
-        let file = builder.into_inner().context("finish tarball")?;
-        file.sync_all().context("sync tarball")
-    })
-    .await?;
+    writer.finish().await?;
     tokio::fs::copy(tarball.file_path(), &opts.output)
         .await
         .context("copy tarball to destination")?;
     info!(filename = %opts.output, "copied final tarball to destination");
 
     Ok(())
-}
-
-/// Add a file to the tarball.
-async fn append(
-    mut builder: Builder<File>,
-    path: &Path,
-    name: impl AsRef<Path>,
-) -> Result<Builder<File>> {
-    let (path, name) = (path.to_owned(), name.as_ref().to_owned());
-    run_blocking(move || {
-        builder.append_path_with_name(path, name)?;
-        Ok(builder)
-    })
-    .await
-}
-
-/// The `tar` crate is synchronous, so everything that reads or writes a tarball runs on a blocking thread.
-/// `work` runs inside the current span, so its log lines keep the reexport context.
-async fn run_blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let span = Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(work))
-        .await
-        .context("join blocking task")?
 }
