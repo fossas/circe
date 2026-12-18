@@ -580,7 +580,7 @@ impl Source for Tarball {
 /// If it doesn't exist, this function returns an error.
 #[tracing::instrument]
 async fn find_image(docker: &Docker, reference: &str) -> Result<String> {
-    let opts = bollard::image::ListImagesOptions::<String> {
+    let opts = bollard::query_parameters::ListImagesOptions {
         all: true,
         ..Default::default()
     };
