@@ -8,7 +8,7 @@
 //! `docker save` in Docker 25 and later writes both layouts; the OCI layout is preferred.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -61,7 +61,7 @@ pub enum LayerLocation {
 pub async fn find_image(tarball: &Path, platform: Option<&Platform>) -> Result<Image> {
     let contents = Contents::read(tarball).await.context("read archive")?;
 
-    let index = contents.oci_index();
+    let index = contents.oci_index()?;
     if let Some(index) = &index {
         if let Some(layers) = contents.oci_layers(index, platform)? {
             let digest = match index.manifests.first() {
@@ -312,11 +312,19 @@ impl Contents {
 
     /// The outermost OCI index. It isn't always at the root of the archive,
     /// since users create these archives by running `tar` on a directory.
-    fn oci_index(&self) -> Option<OciIndex> {
-        self.files()
+    ///
+    /// Returns an error if the index can't be read, so that `--platform` is never ignored.
+    fn oci_index(&self) -> Result<Option<OciIndex>> {
+        let Some((path, file)) = self
+            .files()
             .filter(|(path, _)| path.ends_with("index.json"))
             .min_by_key(|(path, _)| path.components().count())
-            .and_then(|(_, file)| file.parse())
+        else {
+            return Ok(None);
+        };
+        file.parse()
+            .map(Some)
+            .ok_or_else(|| eyre!("read OCI index: {path:?}"))
     }
 
     /// Choose an image from the index and return its layers.
@@ -326,7 +334,7 @@ impl Contents {
         index: &OciIndex,
         platform: Option<&Platform>,
     ) -> Result<Option<Vec<Layer>>> {
-        let images = self.oci_images(index, None, MAX_DEPTH);
+        let images = self.oci_images(index, None, &mut HashSet::new());
         let multiple = images.len() > 1;
         let mut available = images
             .into_iter()
@@ -429,39 +437,39 @@ impl Contents {
     /// ```
     ///
     /// Only the digests in the inner index point to image manifests.
+    ///
+    /// Each nested index is read once, so that an index listed many times, or in a cycle,
+    /// can't make this run for a long time.
     fn oci_images(
         &self,
         index: &OciIndex,
         parent: Option<&OciPlatform>,
-        depth: usize,
+        visited: &mut HashSet<String>,
     ) -> Vec<OciImage> {
-        if depth == 0 {
-            return Vec::new();
+        let mut images = Vec::new();
+        for descriptor in &index.manifests {
+            let platform = descriptor.platform.as_ref().or(parent);
+            if platform.is_some_and(OciPlatform::is_unknown) {
+                continue;
+            }
+
+            let blob = self.blob(&descriptor.digest);
+            if let Some(nested) = blob.and_then(File::parse::<OciIndex>) {
+                if visited.insert(descriptor.digest.as_hex()) {
+                    images.extend(self.oci_images(&nested, platform, visited));
+                }
+                continue;
+            }
+
+            let manifest = blob
+                .and_then(File::parse::<OciManifest>)
+                .filter(|m| m.layers.iter().all(|l| self.blob(&l.digest).is_some()));
+            images.push(OciImage {
+                platform: platform.cloned(),
+                manifest,
+            });
         }
-
-        index
-            .manifests
-            .iter()
-            .flat_map(|descriptor| {
-                let platform = descriptor.platform.as_ref().or(parent);
-                if platform.is_some_and(OciPlatform::is_unknown) {
-                    return Vec::new();
-                }
-
-                let blob = self.blob(&descriptor.digest);
-                if let Some(nested) = blob.and_then(File::parse::<OciIndex>) {
-                    return self.oci_images(&nested, platform, depth - 1);
-                }
-
-                let manifest = blob
-                    .and_then(File::parse::<OciManifest>)
-                    .filter(|m| m.layers.iter().all(|l| self.blob(&l.digest).is_some()));
-                vec![OciImage {
-                    platform: platform.cloned(),
-                    manifest,
-                }]
-            })
-            .collect()
+        images
     }
 
     /// The manifest of a Docker archive, if this is one.
