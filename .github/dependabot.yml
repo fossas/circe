@@ -12,10 +12,6 @@ updates:
       rollup:
         patterns:
           - "*"
-        # Bollard gets its own PR, so that a failing Bollard upgrade
-        # doesn't block the other updates.
-        exclude-patterns:
-          - "bollard"
 
   - package-ecosystem: "github-actions"
     directory: "/"
