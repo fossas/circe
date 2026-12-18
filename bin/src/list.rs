@@ -58,6 +58,7 @@ async fn strategy_daemon(opts: &Options) -> Result<Outcome> {
     }
 
     let daemon = Daemon::builder()
+        .maybe_platform(opts.target.platform.as_ref())
         .reference(&opts.target.image)
         .build()
         .await
@@ -82,6 +83,7 @@ async fn strategy_tarball(opts: &Options) -> Result<Outcome> {
         .unwrap_or_else(|| opts.target.image.clone().into())
         .to_string();
     let tarball = Tarball::builder()
+        .maybe_platform(opts.target.platform.as_ref())
         .path(path)
         .name(name)
         .build()

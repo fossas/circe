@@ -234,6 +234,7 @@ async fn strategy_daemon(opts: &Options) -> Result<Outcome> {
     let layer_filters = opts.layer_filters()?;
     let file_filters = opts.file_filters()?;
     let daemon = Daemon::builder()
+        .maybe_platform(opts.target.platform.as_ref())
         .reference(&opts.target.image)
         .layer_filters(layer_filters)
         .file_filters(file_filters)
@@ -263,6 +264,7 @@ async fn strategy_tarball(opts: &Options) -> Result<Outcome> {
         .to_string();
 
     let tarball = Tarball::builder()
+        .maybe_platform(opts.target.platform.as_ref())
         .path(path)
         .name(name)
         .file_filters(file_filters)

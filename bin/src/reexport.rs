@@ -6,7 +6,7 @@ use circe_lib::{
     Authentication, Digest, Reference, Source, TarWriter,
 };
 use clap::Parser;
-use color_eyre::eyre::{bail, Context, Result};
+use color_eyre::eyre::{bail, ensure, Context, Result};
 use derive_more::Debug;
 use pluralizer::pluralize;
 use std::{path::PathBuf, str::FromStr};
@@ -25,6 +25,12 @@ pub struct Options {
     #[arg(default_value = "image.tar")]
     output: String,
 }
+
+/// FOSSA CLI reads uncompressed Docker archives itself when re-exporting fails.
+/// It then takes the project name from the image tag instead of the file name,
+/// so re-exporting these archives would rename existing FOSSA projects.
+const NOT_NEEDED: &str =
+    "image is already an uncompressed docker archive, which FOSSA CLI reads without re-exporting";
 
 #[tracing::instrument]
 pub async fn main(opts: Options) -> Result<()> {
@@ -67,6 +73,7 @@ async fn strategy_daemon(opts: &Options) -> Result<Outcome> {
 
     let tag = opts.target.image.clone();
     let daemon = Daemon::builder()
+        .maybe_platform(opts.target.platform.as_ref())
         .reference(&tag)
         .build()
         .await
@@ -93,11 +100,14 @@ async fn strategy_tarball(opts: &Options) -> Result<Outcome> {
 
     tracing::info!(path = %path.display(), name = %name, "using local tarball");
     let tarball = Tarball::builder()
+        .maybe_platform(opts.target.platform.as_ref())
         .path(path)
         .name(&name)
         .build()
         .await
         .context("build tarball reference")?;
+
+    ensure!(!tarball.is_uncompressed_docker_archive(), NOT_NEEDED);
 
     let digest = tarball.digest().await.context("get image digest")?.as_hex();
     let tag = format!("{name}:{digest}");

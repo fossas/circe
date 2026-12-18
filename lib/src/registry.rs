@@ -352,20 +352,29 @@ fn target_platform_resolver(target: Platform) -> impl Fn(&[ImageIndexEntry]) -> 
 }
 
 fn current_platform_resolver(entries: &[ImageIndexEntry]) -> Option<String> {
-    let current_os = go_os();
-    let current_arch = go_arch();
-    let linux = Platform::LINUX;
-    let amd64 = Platform::AMD64;
     entries
         .iter()
-        .priority_find(|entry| match entry.platform.as_ref() {
-            None => 0,
-            Some(p) if p.os == current_os && p.architecture == current_arch => 1,
-            Some(p) if p.os == linux && p.architecture == current_arch => 2,
-            Some(p) if p.os == linux && p.architecture == amd64 => 3,
-            _ => 4,
+        .priority_find(|entry| {
+            platform_priority(
+                entry
+                    .platform
+                    .as_ref()
+                    .map(|p| (p.os.as_str(), p.architecture.as_str())),
+            )
         })
         .map(|entry| entry.digest.clone())
+}
+
+/// The priority of an image with the given OS and architecture when the user didn't request a platform.
+/// Lower numbers are higher priority.
+pub(crate) fn platform_priority(platform: Option<(&str, &str)>) -> usize {
+    match platform {
+        None => 0,
+        Some((os, arch)) if os == go_os() && arch == go_arch() => 1,
+        Some((Platform::LINUX, arch)) if arch == go_arch() => 2,
+        Some((Platform::LINUX, Platform::AMD64)) => 3,
+        _ => 4,
+    }
 }
 
 /// Returns the current OS as a string that matches a `GOOS` constant.

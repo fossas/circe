@@ -10,15 +10,14 @@ use async_tempfile::TempFile;
 use bytes::{Bytes, BytesMut};
 use color_eyre::{
     eyre::{bail, Context, OptionExt},
-    Result, Section, SectionExt,
+    Result,
 };
 use futures_lite::{Stream, StreamExt};
 use os_str_bytes::OsStrBytesExt;
-use serde::de::DeserializeOwned;
 use tap::Pipe;
 use tar::{Archive, Entry};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
-use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 
 use crate::{
@@ -116,66 +115,6 @@ pub async fn collect_tmp<E: std::error::Error + Send + Sync + 'static>(
     let file = writer.into_inner();
     file.sync_all().await.context("sync file")?;
     Ok(file)
-}
-
-/// Buffer the contents of a byte stream.
-/// Limited to 100MB of memory.
-#[tracing::instrument(skip(stream))]
-pub async fn collect_buf(stream: impl Stream<Item = Chunk> + Unpin) -> Result<Bytes> {
-    let mut read = StreamReader::new(stream.take(100 * 1024 * 1024));
-    let mut buf = Vec::new();
-    read.read_to_end(&mut buf).await.context("read file")?;
-    Ok(Bytes::from(buf))
-}
-
-/// Collect the contents of a byte stream and parse them as JSON.
-/// Limited to 100MB of buffered memory; the parsed JSON object can be larger.
-#[tracing::instrument(skip(stream))]
-pub async fn collect_json<T: DeserializeOwned>(
-    stream: impl Stream<Item = Chunk> + Unpin,
-) -> Result<T> {
-    let content = collect_buf(stream).await?;
-    serde_json::from_slice(&content)
-        .context("parse json")
-        .with_section(|| display_maybe_json(&content).header("Content"))
-}
-
-fn display_maybe_json(content: &[u8]) -> String {
-    if content.iter().take(8000).any(|&b| b == b'\0') {
-        String::from("<binary>")
-    } else if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&content) {
-        json.to_string()
-    } else {
-        String::from_utf8_lossy(content).to_string()
-    }
-}
-
-/// Read a the buffered contents of a specific file out of a tarball.
-/// Returns the parsed contents and path of the first file for which the closure evaluates to `true`.
-/// If no file is found, this function returns `None`.
-#[tracing::instrument(skip(closure))]
-pub async fn extract_json<T: DeserializeOwned>(
-    tarball: &Path,
-    closure: impl Fn(&Path) -> bool + Send + 'static,
-) -> Result<Option<T>> {
-    match extract_file(tarball, closure).await? {
-        Some(stream) => collect_json(stream).await.map(Some),
-        None => Ok(None),
-    }
-}
-
-/// Read a the buffered contents of a specific file out of a tarball.
-/// Returns the contents of the first file for which the closure evaluates to `true`.
-/// If no file is found, this function returns `None`.
-#[tracing::instrument(skip(closure))]
-pub async fn extract_file_buf(
-    tarball: &Path,
-    closure: impl Fn(&Path) -> bool + Send + 'static,
-) -> Result<Option<Bytes>> {
-    match extract_file(tarball, closure).await? {
-        Some(stream) => collect_buf(stream).await.map(Some),
-        None => Ok(None),
-    }
 }
 
 /// Read a the contents of a specific file out of a tarball.
@@ -513,6 +452,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use simple_test_case::test_case;
     use tar::{Builder, EntryType, Header};
+    use tokio_util::io::StreamReader;
 
     #[test]
     fn test_is_whiteout() {
@@ -802,6 +742,17 @@ mod tests {
             .expect_err("enumerate truncated layer");
     }
 
+    async fn extract(tarball: &Path, name: &'static str) -> Result<Option<String>> {
+        let Some(stream) = extract_file(tarball, move |path| path == Path::new(name)).await? else {
+            return Ok(None);
+        };
+        let mut content = String::new();
+        StreamReader::new(stream)
+            .read_to_string(&mut content)
+            .await?;
+        Ok(Some(content))
+    }
+
     #[tokio::test]
     async fn extracts_one_file_from_tarball() -> Result<()> {
         let dir = async_tempfile::TempDir::new().await?;
@@ -812,14 +763,12 @@ mod tests {
         ]);
         tokio::fs::write(&tarball, &content).await?;
 
-        let found = extract_file_buf(&tarball, |path| path == Path::new("b")).await?;
-        assert_eq!(found.as_deref(), Some(b"second".as_slice()));
-        let missing = extract_file_buf(&tarball, |path| path == Path::new("c")).await?;
-        assert_eq!(missing, None);
+        assert_eq!(extract(&tarball, "b").await?.as_deref(), Some("second"));
+        assert_eq!(extract(&tarball, "c").await?, None);
 
         // Cut the archive inside the content of the second file.
         tokio::fs::write(&tarball, &content[..1024 + 512 + 3]).await?;
-        let _ = extract_file_buf(&tarball, |path| path == Path::new("b"))
+        let _ = extract(&tarball, "b")
             .await
             .expect_err("extract from truncated tarball");
         Ok(())
