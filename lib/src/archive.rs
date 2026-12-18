@@ -33,6 +33,10 @@ const MAX_JSON_SIZE: u64 = 16 * 1024 * 1024;
 /// Bounds how far links and nested indexes are followed, so that a cycle can't loop forever.
 const MAX_DEPTH: usize = 16;
 
+/// Bounds how many index entries are read in all, so that a crafted archive can't use up
+/// memory or time. Real archives list a few dozen.
+const MAX_INDEX_ENTRIES: usize = 10_000;
+
 /// The image selected from an archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
@@ -334,7 +338,8 @@ impl Contents {
         index: &OciIndex,
         platform: Option<&Platform>,
     ) -> Result<Option<Vec<Layer>>> {
-        let images = self.oci_images(index, None, &mut HashSet::new(), MAX_DEPTH);
+        let mut budget = MAX_INDEX_ENTRIES;
+        let images = self.oci_images(index, None, &mut HashSet::new(), &mut budget, MAX_DEPTH)?;
         let multiple = images.len() > 1;
         let mut available = images
             .into_iter()
@@ -445,13 +450,17 @@ impl Contents {
         index: &OciIndex,
         parent: Option<&OciPlatform>,
         visited: &mut HashSet<(String, Option<OciPlatform>)>,
+        budget: &mut usize,
         depth: usize,
-    ) -> Vec<OciImage> {
+    ) -> Result<Vec<OciImage>> {
         let mut images = Vec::new();
         if depth == 0 {
-            return images;
+            return Ok(images);
         }
         for descriptor in &index.manifests {
+            *budget = budget.checked_sub(1).ok_or_else(|| {
+                eyre!("archive index lists more than {MAX_INDEX_ENTRIES} entries")
+            })?;
             let platform = descriptor.platform.as_ref().or(parent);
             if platform.is_some_and(OciPlatform::is_unknown) {
                 continue;
@@ -464,7 +473,7 @@ impl Contents {
             let blob = self.blob(&descriptor.digest);
             if let Some(nested) = blob.and_then(File::parse::<OciIndex>) {
                 visited.insert(key);
-                images.extend(self.oci_images(&nested, platform, visited, depth - 1));
+                images.extend(self.oci_images(&nested, platform, visited, budget, depth - 1)?);
                 continue;
             }
 
@@ -476,7 +485,7 @@ impl Contents {
                 manifest,
             });
         }
-        images
+        Ok(images)
     }
 
     /// The manifest of a Docker archive, if this is one.

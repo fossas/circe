@@ -374,6 +374,32 @@ async fn long_index_chain_is_an_error() -> Result<()> {
     Ok(())
 }
 
+/// One index listed under many platforms, each of which reads all its entries, is an error
+/// once the total passes circe's limit.
+#[tokio::test]
+async fn too_many_index_entries_is_an_error() -> Result<()> {
+    let child = json!({ "manifests": vec![json!({ "digest": sha256(b"missing") }); 1_000] });
+    let child = child.to_string();
+    let descriptors = (0..20)
+        .map(|n| {
+            json!({
+                "digest": sha256(child.as_bytes()),
+                "platform": { "os": "linux", "architecture": "arm", "variant": format!("v{n}") },
+            })
+        })
+        .collect::<Vec<_>>();
+    let archive = TestArchive::new()
+        .blob(child.as_bytes())?
+        .json("index.json", &json!({ "manifests": descriptors }))?
+        .write()
+        .await?;
+
+    let error = open(archive.file_path(), None).await.expect_err("open");
+    let error = format!("{error:#}");
+    assert!(error.contains("more than 10000 entries"), "{error}");
+    Ok(())
+}
+
 /// JSON may start with whitespace.
 #[tokio::test]
 async fn manifest_with_leading_whitespace() -> Result<()> {
