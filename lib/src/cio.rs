@@ -860,19 +860,17 @@ mod tests {
     /// The umask is set for the whole process, so this relies on nextest running each test in its own process.
     #[cfg(unix)]
     #[tokio::test]
-    #[expect(unsafe_code, reason = "setting the umask needs libc")]
     async fn unlisted_parent_directories_are_only_writable_by_owner() -> Result<()> {
+        use rustix::{fs::Mode, process::umask};
         use std::os::unix::fs::PermissionsExt;
 
-        struct RestoreUmask(libc::mode_t);
+        struct RestoreUmask(Mode);
         impl Drop for RestoreUmask {
             fn drop(&mut self) {
-                // SAFETY: `umask` only swaps the process's file mode mask.
-                unsafe { libc::umask(self.0) };
+                umask(self.0);
             }
         }
-        // SAFETY: as above.
-        let _restore = RestoreUmask(unsafe { libc::umask(0o002) });
+        let _restore = RestoreUmask(umask(Mode::from_raw_mode(0o002)));
 
         let output = async_tempfile::TempDir::new().await?;
         let content = layer(&[
