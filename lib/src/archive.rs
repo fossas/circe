@@ -8,7 +8,7 @@
 //! `docker save` in Docker 25 and later writes both layouts; the OCI layout is preferred.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -129,7 +129,7 @@ struct OciDescriptor {
     platform: Option<OciPlatform>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct OciPlatform {
     os: String,
     architecture: String,
@@ -339,7 +339,7 @@ impl Contents {
         platform: Option<&Platform>,
     ) -> Result<Option<Vec<Layer>>> {
         let mut budget = MAX_INDEX_ENTRIES;
-        let images = self.oci_images(index, None, &mut HashSet::new(), &mut budget, MAX_DEPTH)?;
+        let images = self.oci_images(index, None, &mut budget, MAX_DEPTH)?;
         let multiple = images.len() > 1;
         let mut available = images
             .into_iter()
@@ -443,13 +443,11 @@ impl Contents {
     ///
     /// Only the digests in the inner index point to image manifests.
     ///
-    /// Each nested index is read once for each platform, so that an index listed many times
-    /// can't make this run for a long time. `depth` stops a long chain of indexes.
+    /// `budget` limits the total number of entries read, and `depth` stops a long chain of indexes.
     fn oci_images(
         &self,
         index: &OciIndex,
         parent: Option<&OciPlatform>,
-        visited: &mut HashSet<(String, Option<OciPlatform>)>,
         budget: &mut usize,
         depth: usize,
     ) -> Result<Vec<OciImage>> {
@@ -466,14 +464,9 @@ impl Contents {
                 continue;
             }
 
-            let key = (descriptor.digest.as_hex(), platform.cloned());
-            if visited.contains(&key) {
-                continue;
-            }
             let blob = self.blob(&descriptor.digest);
             if let Some(nested) = blob.and_then(File::parse::<OciIndex>) {
-                visited.insert(key);
-                images.extend(self.oci_images(&nested, platform, visited, budget, depth - 1)?);
+                images.extend(self.oci_images(&nested, platform, budget, depth - 1)?);
                 continue;
             }
 

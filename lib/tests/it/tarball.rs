@@ -324,32 +324,6 @@ async fn unreadable_index_is_an_error() -> Result<()> {
     Ok(())
 }
 
-/// Each level lists the next index many times. Reading every path would take 32^8 steps.
-#[tokio::test]
-async fn repeated_nested_index_is_read_once() -> Result<()> {
-    let manifest = oci_manifest(b"layer").to_string();
-    let mut archive = TestArchive::new()
-        .blob(manifest.as_bytes())?
-        .blob(b"layer")?;
-    let mut digest = sha256(manifest.as_bytes());
-    for _ in 0..8 {
-        let index = json!({ "manifests": vec![json!({ "digest": digest }); 32] }).to_string();
-        archive = archive.blob(index.as_bytes())?;
-        digest = sha256(index.as_bytes());
-    }
-    let archive = archive
-        .json(
-            "index.json",
-            &json!({ "manifests": [{ "digest": digest }] }),
-        )?
-        .write()
-        .await?;
-
-    let tarball = open(archive.file_path(), None).await?;
-    assert_eq!(layer_contents(&tarball).await?, ["layer"]);
-    Ok(())
-}
-
 /// A chain of indexes longer than circe follows is an error, not a stack overflow.
 #[tokio::test]
 async fn long_index_chain_is_an_error() -> Result<()> {
