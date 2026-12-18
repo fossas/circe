@@ -16,14 +16,12 @@ use futures_lite::{Stream, StreamExt};
 use os_str_bytes::OsStrBytesExt;
 use tap::Pipe;
 use tar::{Archive, Entry};
-use tokio::{
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter},
-    sync::mpsc,
-};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio_util::io::ReaderStream;
-use tracing::{debug, warn, Span};
+use tracing::{debug, warn};
 
 use crate::{
+    tar_io::{read_tar, read_tar_file},
     transform::{self, Chunk},
     Digest, FilterMatch, Filters, Layer, LayerMediaType, LayerMediaTypeFlag,
 };
@@ -42,97 +40,6 @@ macro_rules! unwrap_warn {
             }
         }
     };
-}
-
-/// Read a tar archive from a stream.
-///
-/// The `tar` crate is synchronous, so `work` runs on a blocking thread and the stream is read here
-/// and sent to it in chunks. If this future is dropped, the next read in `work` returns an error,
-/// so a stalled download doesn't keep the thread.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the archive is read on a blocking thread"
-)]
-async fn read_tar<T: Send + 'static>(
-    mut stream: impl Stream<Item = Chunk> + Unpin,
-    work: impl FnOnce(Archive<ChunkReader>) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let (tx, chunks) = mpsc::channel(16);
-    let send_chunks = async move {
-        while let Some(chunk) = stream.next().await {
-            if tx.send(Message::Chunk(chunk)).await.is_err() {
-                return;
-            }
-        }
-        // This only fails if `work` finished without reading the whole stream.
-        let _ = tx.send(Message::End).await;
-    };
-
-    let archive = Archive::new(ChunkReader {
-        chunks,
-        current: Bytes::new(),
-        ended: false,
-    });
-    let mut work = std::pin::pin!(run_blocking(move || work(archive)));
-    tokio::select! {
-        result = &mut work => result,
-        _ = send_chunks => work.await,
-    }
-}
-
-/// Read a tar archive from a file on disk.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the archive is read on a blocking thread"
-)]
-pub async fn read_tar_file<T: Send + 'static>(
-    path: &Path,
-    work: impl FnOnce(Archive<std::fs::File>) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let path = path.to_owned();
-    run_blocking(move || {
-        let file = std::fs::File::open(path).context("open tarball")?;
-        work(Archive::new(file))
-    })
-    .await
-}
-
-/// Run `work` on a blocking thread, inside the current span.
-async fn run_blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let span = Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(work))
-        .await
-        .context("join blocking task")?
-}
-
-enum Message {
-    Chunk(Chunk),
-    End,
-}
-
-/// Reads chunks sent from async code. Only use this on a blocking thread.
-struct ChunkReader {
-    chunks: mpsc::Receiver<Message>,
-    current: Bytes,
-    ended: bool,
-}
-
-impl Read for ChunkReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        while self.current.is_empty() && !self.ended {
-            match self.chunks.blocking_recv() {
-                Some(Message::Chunk(chunk)) => self.current = chunk?,
-                Some(Message::End) => self.ended = true,
-                None => return Err(std::io::Error::other("the stream was dropped")),
-            }
-        }
-
-        let len = buf.len().min(self.current.len());
-        buf[..len].copy_from_slice(&self.current.split_to(len));
-        Ok(len)
-    }
 }
 
 /// Hash the specified file on disk.
@@ -368,14 +275,29 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let is_file = kind.is_file() || kind.is_contiguous() || kind.is_gnu_sparse();
-        if unpacked && (kind.is_dir() || is_file) {
-            let path = output.join(strip_root(entry.path()?));
-            let mut permissions = std::fs::symlink_metadata(&path)?.permissions();
-            let owner = if kind.is_dir() { 0o700 } else { 0o600 };
-            if permissions.mode() & owner != owner {
-                permissions.set_mode(permissions.mode() | owner);
-                std::fs::set_permissions(&path, permissions)?;
+        // Check what `tar` created instead of the entry type, because they can differ:
+        // `tar` creates a regular file for device files, FIFOs and unknown types,
+        // and a directory for an old-style entry whose path ends in `/`.
+        // Some entries, such as PAX global headers, create nothing.
+        // A hard link is another name for a file that was already unpacked, and that file may also
+        // have names outside `output`, so its permissions are left alone.
+        // An entry such as `./` unpacks to `output` itself, and `tar` leaves it alone.
+        let path = output.join(strip_root(entry.path()?));
+        if unpacked && !kind.is_hard_link() && path != output {
+            let owner = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => Some((0o700, metadata.permissions())),
+                Ok(metadata) if metadata.is_file() => Some((0o600, metadata.permissions())),
+                _ => None,
+            };
+
+            // `tar` doesn't set permissions when the mode in the header can't be parsed,
+            // so this also removes write access for other users, as the archive's mask does.
+            if let Some((owner, mut permissions)) = owner {
+                let mode = (permissions.mode() | owner) & !0o022;
+                if permissions.mode() != mode {
+                    permissions.set_mode(mode);
+                    std::fs::set_permissions(&path, permissions)?;
+                }
             }
         }
     }
@@ -521,6 +443,10 @@ fn is_whiteout(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the tests build archives in memory"
+)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
@@ -555,7 +481,6 @@ mod tests {
         Symlink(&'static str),
     }
 
-    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
     fn layer(nodes: &[(&str, Node)]) -> Vec<u8> {
         let mut builder = Builder::new(Vec::new());
         for (path, node) in nodes {
@@ -639,6 +564,74 @@ mod tests {
         Ok(())
     }
 
+    /// Entries that `tar` handles in unusual ways:
+    /// - A PAX global header is returned as an entry, but creates nothing.
+    /// - Layers built with `tar -c .` start with `./`, which unpacks to the output directory itself.
+    /// - A mode that can't be parsed is ignored.
+    /// - A contiguous file is unpacked as a regular file.
+    #[tokio::test]
+    async fn unpacks_unusual_entries() -> Result<()> {
+        let mut builder = Builder::new(Vec::new());
+
+        let mut global = Header::new_ustar();
+        global.set_entry_type(EntryType::XGlobalHeader);
+        global.set_size(0);
+        builder.append_data(&mut global, "pax_global_header", std::io::empty())?;
+
+        let mut current = Header::new_gnu();
+        current.set_entry_type(EntryType::Directory);
+        current.set_size(0);
+        current.set_mode(0o755);
+        builder.append_data(&mut current, "./", std::io::empty())?;
+
+        let mut dir = Header::new_gnu();
+        dir.set_entry_type(EntryType::Directory);
+        dir.set_size(0);
+        dir.as_old_mut().mode = *b"invalid\0";
+        builder.append_data(&mut dir, "dir", std::io::empty())?;
+
+        let mut file = Header::new_gnu();
+        file.set_entry_type(EntryType::Continuous);
+        file.set_size(7);
+        file.set_mode(0o000);
+        builder.append_data(&mut file, "contiguous", b"content".as_slice())?;
+
+        let output = async_tempfile::TempDir::new().await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::Permissions::from_mode(0o775);
+            tokio::fs::set_permissions(output.dir_path(), permissions).await?;
+        }
+
+        // `apply` only logs an entry that fails, so unpack each one here and fail the test instead.
+        let dir_path = output.dir_path().to_owned();
+        read_tar(chunks(&builder.into_inner()?), move |mut archive| {
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let path = entry.path()?.into_owned();
+                unpack_entry(&mut entry, &dir_path).with_context(|| format!("unpack {path:?}"))?;
+            }
+            Ok(())
+        })
+        .await?;
+
+        assert!(output.dir_path().join("dir").is_dir());
+        let file = output.dir_path().join("contiguous");
+        assert_eq!(tokio::fs::read_to_string(file).await?, "content");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let metadata = tokio::fs::metadata(output.dir_path()).await?;
+            assert_eq!(
+                metadata.permissions().mode() & 0o777,
+                0o775,
+                "output directory"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn unpacks_files_inside_read_only_directories() -> Result<()> {
         let output = async_tempfile::TempDir::new().await?;
@@ -655,30 +648,81 @@ mod tests {
         Ok(())
     }
 
-    /// `tar` unpacks contiguous files as regular files, and ignores modes that it can't parse.
+    /// `tar` creates regular files for device files and unknown types, and a directory for an
+    /// old-style entry whose path ends in `/`. The owner can read and write all of them.
+    #[cfg(unix)]
     #[tokio::test]
-    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
-    async fn unpacks_unusual_entries() -> Result<()> {
-        let mut builder = Builder::new(Vec::new());
+    async fn owner_can_use_entries_unpacked_as_another_type() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
 
-        let mut dir = Header::new_gnu();
-        dir.set_entry_type(EntryType::Directory);
+        let mut builder = Builder::new(Vec::new());
+        for (path, kind) in [
+            ("device", EntryType::Char),
+            ("unknown", EntryType::new(b'Z')),
+        ] {
+            let mut header = Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(7);
+            header.set_mode(0o000);
+            builder.append_data(&mut header, path, b"content".as_slice())?;
+        }
+
+        // `set_path` removes the trailing `/`, so this writes the name directly.
+        let mut dir = Header::new_old();
+        dir.as_old_mut().name[..4].copy_from_slice(b"old/");
+        dir.set_entry_type(EntryType::Regular);
         dir.set_size(0);
-        dir.as_old_mut().mode = *b"invalid\0";
-        builder.append_data(&mut dir, "dir", std::io::empty())?;
+        dir.set_mode(0o000);
+        dir.set_cksum();
+        builder.append(&dir, std::io::empty())?;
 
         let mut file = Header::new_gnu();
-        file.set_entry_type(EntryType::Continuous);
         file.set_size(7);
-        file.set_mode(0o000);
-        builder.append_data(&mut file, "contiguous", b"content".as_slice())?;
+        file.set_mode(0o644);
+        builder.append_data(&mut file, "old/file", b"content".as_slice())?;
 
         let output = async_tempfile::TempDir::new().await?;
         apply(&builder.into_inner()?, output.dir_path()).await?;
 
-        assert!(output.dir_path().join("dir").is_dir());
-        let file = output.dir_path().join("contiguous");
-        assert_eq!(tokio::fs::read_to_string(file).await?, "content");
+        for path in ["device", "unknown", "old/file"] {
+            let path = output.dir_path().join(path);
+            assert_eq!(
+                tokio::fs::read_to_string(&path).await?,
+                "content",
+                "{path:?}"
+            );
+        }
+        let mode = tokio::fs::metadata(output.dir_path().join("old"))
+            .await?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o700, 0o700, "owner can use old/");
+        Ok(())
+    }
+
+    /// A hard link added by a layer doesn't change the permissions of the file it links to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hard_link_keeps_target_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outside = async_tempfile::TempDir::new().await?;
+        let target = outside.dir_path().join("target");
+        tokio::fs::write(&target, "content").await?;
+        tokio::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o444)).await?;
+
+        let output = async_tempfile::TempDir::new().await?;
+        tokio::fs::hard_link(&target, output.dir_path().join("existing")).await?;
+
+        let mut builder = Builder::new(Vec::new());
+        let mut link = Header::new_gnu();
+        link.set_entry_type(EntryType::Link);
+        link.set_size(0);
+        builder.append_link(&mut link, "copy", "existing")?;
+        apply(&builder.into_inner()?, output.dir_path()).await?;
+
+        let mode = tokio::fs::metadata(&target).await?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o444, "target unchanged");
         Ok(())
     }
 
@@ -730,45 +774,23 @@ mod tests {
         Ok(())
     }
 
-    /// This runs on a single-threaded runtime, so the other task can only run
-    /// if reading the archive doesn't block the thread.
+    /// `apply_archive` logs a failed entry and goes on to the next one,
+    /// so reading must not go on after the stream returns an error.
     #[tokio::test]
-    async fn reading_tar_leaves_runtime_free() -> Result<()> {
-        let (release, released) = std::sync::mpsc::channel();
-        let other = tokio::spawn(async move { release.send(()).expect("release reader") });
+    async fn stream_error_fails_the_layer() -> Result<()> {
+        let output = async_tempfile::TempDir::new().await?;
+        let content = layer(&[("a", Node::File(0o644, "a")), ("b", Node::File(0o644, "b"))]);
 
-        read_tar(chunks(&layer(&[])), move |_| {
-            released
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .context("wait for other task")
-        })
-        .await?;
-        other.await.context("join other task")
-    }
-
-    #[tokio::test]
-    async fn dropping_the_read_stops_the_blocking_thread() {
-        let (started, wait_started) = tokio::sync::oneshot::channel();
-        let (finished, wait_finished) = tokio::sync::oneshot::channel();
-        let stalled = futures_lite::stream::pending::<Chunk>();
-        let read = read_tar(stalled, move |mut archive| {
-            started.send(()).expect("report start");
-            let failed = archive
-                .entries()?
-                .next()
-                .is_some_and(|entry| entry.is_err());
-            finished.send(failed).expect("report finish");
-            Ok(())
-        });
-
-        tokio::select! {
-            _ = read => panic!("stalled read finished"),
-            started = wait_started => started.expect("work started"),
-        }
-        let failed = tokio::time::timeout(std::time::Duration::from_secs(10), wait_finished)
+        // Lose the content of `a` and all of `b` with the error. The bytes after it are the
+        // empty blocks that end an archive, so reading on would report success without `b`.
+        let stream = futures_lite::stream::iter([
+            Ok(Bytes::copy_from_slice(&content[..512])),
+            Err(std::io::Error::other("connection reset")),
+            Ok(Bytes::copy_from_slice(&content[2048..])),
+        ]);
+        let _ = apply_tarball(&Filters::parse_glob(["**"])?, stream, output.dir_path())
             .await
-            .expect("blocking thread stopped")
-            .expect("work finished");
-        assert!(failed, "read returned an error");
+            .expect_err("apply layer after a stream error");
+        Ok(())
     }
 }

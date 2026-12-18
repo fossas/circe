@@ -23,9 +23,7 @@ use tar::Archive;
 use tracing::{debug, warn};
 
 use crate::{
-    cio::{file_digest, read_tar_file},
-    ext::PriorityFind,
-    registry::platform_priority,
+    cio::file_digest, ext::PriorityFind, registry::platform_priority, tar_io::read_tar_file,
     Digest, Layer, LayerMediaType, LayerMediaTypeFlag, Platform,
 };
 
