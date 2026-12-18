@@ -61,7 +61,10 @@ async fn read_tar<T: Send + 'static>(
     let (tx, chunks) = mpsc::channel(16);
     let send_chunks = async move {
         while let Some(chunk) = stream.next().await {
-            if tx.send(Message::Chunk(chunk)).await.is_err() {
+            // After an error, the next chunk may not follow on from the last good one.
+            // Stop here, so that every later read in `work` fails.
+            let failed = chunk.is_err();
+            if tx.send(Message::Chunk(chunk)).await.is_err() || failed {
                 return;
             }
         }
@@ -224,7 +227,7 @@ impl Read for ChunkReader {
             match self.chunks.blocking_recv() {
                 Some(Message::Chunk(chunk)) => self.current = chunk?,
                 Some(Message::End) => self.ended = true,
-                None => return Err(std::io::Error::other("the stream was dropped")),
+                None => return Err(std::io::Error::other("the stream stopped early")),
             }
         }
 
@@ -1254,6 +1257,26 @@ mod tests {
 
         drop(append);
         assert_eq!(std::fs::metadata(&tarball)?.len(), 1024);
+        Ok(())
+    }
+
+    /// `apply_archive` logs a failed entry and goes on to the next one,
+    /// so reading must not go on after the stream returns an error.
+    #[tokio::test]
+    async fn stream_error_fails_the_layer() -> Result<()> {
+        let output = async_tempfile::TempDir::new().await?;
+        let content = layer(&[("a", Node::File(0o644, "a")), ("b", Node::File(0o644, "b"))]);
+
+        // Lose the content of `a` and all of `b` with the error. The bytes after it are the
+        // empty blocks that end an archive, so reading on would report success without `b`.
+        let stream = futures_lite::stream::iter([
+            Ok(Bytes::copy_from_slice(&content[..512])),
+            Err(std::io::Error::other("connection reset")),
+            Ok(Bytes::copy_from_slice(&content[2048..])),
+        ]);
+        let _ = apply_tarball(&Filters::parse_glob(["**"])?, stream, output.dir_path())
+            .await
+            .expect_err("apply layer after a stream error");
         Ok(())
     }
 
