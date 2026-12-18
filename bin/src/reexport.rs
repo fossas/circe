@@ -3,7 +3,7 @@ use circe_lib::{
     docker::{Daemon, Tarball},
     fossacli::{Image, Manifest, ManifestEntry, RootFs},
     registry::Registry,
-    Authentication, Digest, Reference, Source,
+    Authentication, Digest, Reference, Source, TarWriter,
 };
 use clap::Parser;
 use color_eyre::eyre::{bail, Context, Result};
@@ -11,7 +11,6 @@ use derive_more::Debug;
 use pluralizer::pluralize;
 use std::{path::PathBuf, str::FromStr};
 use tap::Pipe;
-use tokio_tar::Builder;
 use tracing::{debug, info, warn};
 
 use crate::{extract::Target, try_strategies, Outcome};
@@ -142,14 +141,16 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
     // - https://github.com/fossas/fossa-cli/blob/65046d8b1935a2693e6f30869afbc2efb868352e/src/Container/Tarball.hs#L74
     //
     // It's a lot less error prone to use the disk as working state for the tarball we create:
-    // the `tokio-tar` library automatically creates a lot of metadata for us if it can use an on-disk artifact
+    // the `tar` library automatically creates a lot of metadata for us if it can use an on-disk artifact
     // which we'd otherwise be stuck recreating.
     //
     // While this comes at the cost of a little more IO (we're indirecting through the disk)
     // I think this is worth the cost unless it demonstrates to the contrary..
     let digest = registry.digest().await.context("get image digest")?;
     let tarball = TempFile::new().await.context("create tarball")?;
-    let mut tarball = Builder::new(tarball);
+    let mut writer = TarWriter::create(tarball.file_path())
+        .await
+        .context("open tarball")?;
     let mut written = Vec::new();
 
     for (layer, sequence) in layers.into_iter().zip(1usize..) {
@@ -164,8 +165,8 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
             continue;
         };
 
-        tarball
-            .append_path_with_name(layer_tarball.file_path(), layer.digest.tarball_filename())
+        writer
+            .append(layer_tarball.file_path(), layer.digest.tarball_filename())
             .await
             .context("add layer to tarball")?;
 
@@ -182,8 +183,8 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
         .write_tempfile()
         .await
         .context("write manifest")?;
-    tarball
-        .append_path_with_name(manifest.file_path(), Manifest::filename())
+    writer
+        .append(manifest.file_path(), Manifest::filename())
         .await
         .context("add manifest to tarball")?;
     info!(filename = %Manifest::filename().display(), manifest = %manifest_content, "added manifest to tarball");
@@ -192,14 +193,13 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
         .write_tempfile()
         .await
         .context("write image")?;
-    tarball
-        .append_path_with_name(image.file_path(), Image::filename(&digest))
+    writer
+        .append(image.file_path(), Image::filename(&digest))
         .await
         .context("add image to tarball")?;
     info!(filename = %Image::filename(&digest).display(), image = %image_content, "added image to tarball");
 
-    let tarball = tarball.into_inner().await.context("finish tarball")?;
-    tarball.sync_all().await.context("sync tarball")?;
+    writer.finish().await?;
     tokio::fs::copy(tarball.file_path(), &opts.output)
         .await
         .context("copy tarball to destination")?;
