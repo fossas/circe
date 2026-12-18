@@ -280,13 +280,6 @@ impl Daemon {
     }
 }
 
-impl Daemon {
-    /// See [`Tarball::is_uncompressed_docker_archive`].
-    pub fn is_uncompressed_docker_archive(&self) -> bool {
-        self.tarball.is_uncompressed_docker_archive()
-    }
-}
-
 impl Source for Daemon {
     async fn digest(&self) -> Result<Digest> {
         self.tarball.digest().await

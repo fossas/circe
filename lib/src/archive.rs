@@ -79,20 +79,20 @@ pub async fn find_image(tarball: &Path, platform: Option<&Platform>) -> Result<I
     if let Some(manifest) = contents.docker_manifest() {
         return contents.docker_image(&manifest);
     }
+    ensure!(
+        index.is_none(),
+        "archive does not contain all the layers of any image its index lists"
+    );
 
-    // The archive isn't a complete layout, but may still contain an image manifest:
+    // The archive has no index, but may still contain an image manifest:
     // for example `skopeo copy` to a `dir:` destination writes one without an index.
     let layers = contents
         .manifests()
         .next()
         .ok_or_eyre("no manifest found")?
         .layers;
-    let digest = match index.and_then(|index| index.manifests.into_iter().next()) {
-        Some(manifest) => manifest.digest,
-        None => file_digest(tarball).await?,
-    };
     Ok(Image {
-        digest,
+        digest: file_digest(tarball).await?,
         layers,
         location: LayerLocation::Digest,
     })
@@ -129,6 +129,17 @@ struct OciDescriptor {
 struct OciPlatform {
     os: String,
     architecture: String,
+    variant: Option<String>,
+}
+
+impl std::fmt::Display for OciPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.os, self.architecture)?;
+        match &self.variant {
+            Some(variant) => write!(f, "/{variant}"),
+            None => Ok(()),
+        }
+    }
 }
 
 impl OciPlatform {
@@ -247,7 +258,7 @@ impl Contents {
             let is_json = content
                 .iter()
                 .find(|b| !b.is_ascii_whitespace())
-                .is_some_and(|b| matches!(b, b'{' | b'['));
+                .is_none_or(|b| matches!(b, b'{' | b'['));
             let json = if is_json && size <= MAX_JSON_SIZE {
                 entry.read_to_end(&mut content).context("read entry")?;
                 Some(content)
@@ -317,7 +328,7 @@ impl Contents {
     ) -> Result<Option<Vec<Layer>>> {
         let images = self.oci_images(index, None, MAX_DEPTH);
         let multiple = images.len() > 1;
-        let available = images
+        let mut available = images
             .into_iter()
             .filter_map(|image| Some((image.platform, image.manifest?)))
             .collect::<Vec<_>>();
@@ -328,7 +339,7 @@ impl Contents {
         let platforms = available
             .iter()
             .map(|(platform, _)| match platform {
-                Some(p) => format!("{}/{}", p.os, p.architecture),
+                Some(p) => p.to_string(),
                 None => String::from("unspecified"),
             })
             .collect::<Vec<_>>()
@@ -336,15 +347,25 @@ impl Contents {
 
         // As with registries, the requested platform is ignored if there's only one image.
         let selected = match platform {
-            Some(target) if multiple => available
-                .into_iter()
-                .find(|(platform, _)| {
-                    platform
-                        .as_ref()
-                        .is_none_or(|p| p.os == target.os && p.architecture == target.architecture)
-                })
-                .ok_or_else(|| eyre!("archive does not contain an image for platform {target}"))
-                .with_section(|| platforms.header("Available platforms:"))?,
+            Some(target) if multiple => {
+                // Prefer an exact match, then one that doesn't list a variant, then one with no platform.
+                let rank = |platform: &Option<OciPlatform>| match platform {
+                    None => Some(2),
+                    Some(p) if p.os != target.os || p.architecture != target.architecture => None,
+                    Some(p) if target.variant.is_none() || p.variant == target.variant => Some(0),
+                    Some(p) if p.variant.is_none() => Some(1),
+                    Some(_) => None,
+                };
+                let position = available
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(position, (platform, _))| Some((rank(platform)?, position)))
+                    .min()
+                    .map(|(_, position)| position)
+                    .ok_or_else(|| eyre!("archive does not contain an image for platform {target}"))
+                    .with_section(|| platforms.header("Available platforms:"))?;
+                available.swap_remove(position)
+            }
             _ => {
                 let count = available.len();
                 let selected = available

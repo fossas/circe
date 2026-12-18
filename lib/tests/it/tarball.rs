@@ -199,10 +199,18 @@ fn oci_manifest(layer: &[u8]) -> Value {
 async fn multi_platform(platforms: &[&str], missing: &[&str]) -> Result<TempFile> {
     let descriptor = |platform: &&str| {
         let manifest = oci_manifest(platform.as_bytes()).to_string();
+        let digest = sha256(manifest.as_bytes());
+        if *platform == "unspecified" {
+            return json!({ "digest": digest });
+        }
         let platform = platform.parse::<Platform>().expect("parse platform");
         json!({
-            "digest": sha256(manifest.as_bytes()),
-            "platform": { "os": platform.os, "architecture": platform.architecture },
+            "digest": digest,
+            "platform": {
+                "os": platform.os,
+                "architecture": platform.architecture,
+                "variant": platform.variant,
+            },
         })
     };
     let manifests = platforms.iter().chain(missing).map(descriptor);
@@ -253,6 +261,19 @@ async fn multi_platform_default() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn multi_platform_prefers_exact_match() -> Result<()> {
+    let archive = multi_platform(&["unspecified", "linux/arm/v6", "linux/arm/v7"], &[]).await?;
+    for platform in ["linux/arm/v6", "linux/arm/v7"] {
+        let tarball = open(archive.file_path(), Some(platform.parse()?)).await?;
+        assert_eq!(layer_contents(&tarball).await?, [platform]);
+    }
+
+    let tarball = open(archive.file_path(), Some(Platform::linux_amd64())).await?;
+    assert_eq!(layer_contents(&tarball).await?, ["unspecified"]);
+    Ok(())
+}
+
 /// Docker can save an index that lists every platform along with the content of only one.
 #[tokio::test]
 async fn multi_platform_incomplete() -> Result<()> {
@@ -262,5 +283,41 @@ async fn multi_platform_incomplete() -> Result<()> {
 
     let requested = open(archive.file_path(), Some(Platform::linux_amd64())).await;
     assert!(requested.is_err(), "amd64 is not in the archive");
+    Ok(())
+}
+
+/// A manifest that the index doesn't list is not used in place of the images it does list.
+#[tokio::test]
+async fn index_without_stored_image_is_an_error() -> Result<()> {
+    let listed = oci_manifest(b"listed").to_string();
+    let unlisted = oci_manifest(b"unlisted").to_string();
+    let archive = TestArchive::new()
+        .blob(unlisted.as_bytes())?
+        .blob(b"unlisted")?
+        .json(
+            "index.json",
+            &json!({ "manifests": [{ "digest": sha256(listed.as_bytes()) }] }),
+        )?
+        .write()
+        .await?;
+
+    let error = open(archive.file_path(), None).await.expect_err("open");
+    let error = format!("{error:#}");
+    assert!(error.contains("its index lists"), "{error}");
+    Ok(())
+}
+
+/// JSON may start with whitespace.
+#[tokio::test]
+async fn manifest_with_leading_whitespace() -> Result<()> {
+    let manifest = format!("    {}", oci_manifest(b"layer"));
+    let archive = TestArchive::new()
+        .file("manifest", manifest.as_bytes())?
+        .blob(b"layer")?
+        .write()
+        .await?;
+
+    let tarball = open(archive.file_path(), None).await?;
+    assert_eq!(layer_contents(&tarball).await?, ["layer"]);
     Ok(())
 }

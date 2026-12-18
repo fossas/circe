@@ -79,8 +79,6 @@ async fn strategy_daemon(opts: &Options) -> Result<Outcome> {
         .await
         .context("build daemon reference")?;
 
-    ensure!(!daemon.is_uncompressed_docker_archive(), NOT_NEEDED);
-
     tracing::info!("pulled image from daemon");
     reexport(opts, tag, daemon)
         .await
