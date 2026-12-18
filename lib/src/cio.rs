@@ -135,16 +135,24 @@ impl TarWriter {
     }
 
     /// Add the file at `path` to the archive as `name`.
+    ///
+    /// If this fails, the archive may end partway through an entry,
+    /// so every later call to this writer fails too.
     pub async fn append(&mut self, path: &Path, name: impl AsRef<Path>) -> Result<()> {
         let mut builder = self.0.take().ok_or_eyre("an earlier write failed")?;
         let (path, name) = (path.to_owned(), name.as_ref().to_owned());
-        let (builder, appended) = run_blocking(move || {
-            let appended = builder.append_path_with_name(path, name);
-            Ok((builder, appended))
+        let builder = run_blocking(move || match builder.append_path_with_name(path, name) {
+            Ok(()) => Ok(builder),
+            Err(err) => {
+                // Drop the builder here, on the blocking thread, without writing the
+                // end-of-archive marker after the broken entry.
+                builder.get_mut().discard = true;
+                Err(err).context("append to tarball")
+            }
         })
         .await?;
         self.0 = Some(builder);
-        appended.context("append to tarball")
+        Ok(())
     }
 
     /// Write the end-of-archive marker and flush the file to disk.
@@ -506,7 +514,30 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
         entry.set_preserve_mtime(false);
     }
 
-    let unpacked = entry.unpack_in(output)?;
+    #[cfg(unix)]
+    let created_parents = missing_parents(output, &entry.path()?);
+    let unpacked = entry.unpack_in(output);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        // `tar` creates missing parent directories with the permissions the umask allows,
+        // so other users in the group may be able to write to them.
+        // This runs even if unpacking failed, because `tar` may have created some of them first.
+        for dir in created_parents {
+            let Ok(metadata) = std::fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            let mut permissions = metadata.permissions();
+            let mode = permissions.mode() & !0o022;
+            if metadata.is_dir() && permissions.mode() != mode {
+                permissions.set_mode(mode);
+                std::fs::set_permissions(&dir, permissions)?;
+            }
+        }
+    }
+    let unpacked = unpacked?;
 
     #[cfg(unix)]
     {
@@ -540,6 +571,29 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
     }
 
     Ok(unpacked)
+}
+
+/// The parent directories of `entry_path` inside `output` that don't exist yet.
+///
+/// This builds the destination the same way as [`Entry::unpack_in`], which creates these
+/// directories only after checking that they are inside `output`.
+#[cfg(unix)]
+fn missing_parents(output: &Path, entry_path: &Path) -> Vec<PathBuf> {
+    let mut path = output.to_path_buf();
+    for part in entry_path.components() {
+        match part {
+            std::path::Component::Normal(part) => path.push(part),
+            // `tar` skips these entries without creating anything.
+            std::path::Component::ParentDir => return Vec::new(),
+            _ => {}
+        }
+    }
+
+    path.ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != output && std::fs::symlink_metadata(dir).is_err())
+        .map(Path::to_path_buf)
+        .collect()
 }
 
 /// Enumerate files in a tarball.
@@ -598,7 +652,12 @@ fn safe_symlink(entry: &Entry<'_, impl Read>, dir: &Path) -> Result<bool> {
     );
 
     if let Some(parent) = safe_link.parent() {
-        std::fs::create_dir_all(parent).context("create parent directory")?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        // Other users can't write to the directories this creates, whatever the umask allows.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
+        builder.create(parent).context("create parent directory")?;
     }
 
     symlink(&rel_target, &safe_link)
@@ -792,6 +851,39 @@ mod tests {
 
         for path in ["tmp", "tmp/script"] {
             let metadata = tokio::fs::metadata(output.dir_path().join(path)).await?;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o755, "{path}");
+        }
+        Ok(())
+    }
+
+    /// A layer doesn't have to list the directories its files are in.
+    /// The umask is set for the whole process, so this relies on nextest running each test in its own process.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[expect(unsafe_code, reason = "setting the umask needs libc")]
+    async fn unlisted_parent_directories_are_only_writable_by_owner() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreUmask(libc::mode_t);
+        impl Drop for RestoreUmask {
+            fn drop(&mut self) {
+                // SAFETY: `umask` only swaps the process's file mode mask.
+                unsafe { libc::umask(self.0) };
+            }
+        }
+        // SAFETY: as above.
+        let _restore = RestoreUmask(unsafe { libc::umask(0o002) });
+
+        let output = async_tempfile::TempDir::new().await?;
+        let content = layer(&[
+            ("nested/deeper/file", Node::File(0o644, "content")),
+            ("links/bin", Node::Symlink("/usr/bin")),
+        ]);
+
+        apply(&content, output.dir_path()).await?;
+
+        for path in ["nested", "nested/deeper", "links"] {
+            let metadata = tokio::fs::symlink_metadata(output.dir_path().join(path)).await?;
             assert_eq!(metadata.permissions().mode() & 0o777, 0o755, "{path}");
         }
         Ok(())
@@ -1008,6 +1100,29 @@ mod tests {
         // One header block and one block of content, without the two empty blocks that end an archive.
         let written = tokio::fs::metadata(&tarball).await?.len();
         assert_eq!(written, 1024);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tar_writer_fails_after_a_failed_append() -> Result<()> {
+        let dir = async_tempfile::TempDir::new().await?;
+        let source = dir.dir_path().join("source");
+        tokio::fs::write(&source, "content").await?;
+
+        let mut writer = TarWriter::create(&dir.dir_path().join("out.tar")).await?;
+        let missing = dir.dir_path().join("missing");
+        writer
+            .append(&missing, "missing")
+            .await
+            .expect_err("append a missing file");
+        writer
+            .append(&source, "source")
+            .await
+            .expect_err("append after a failed append");
+        writer
+            .finish()
+            .await
+            .expect_err("finish after a failed append");
         Ok(())
     }
 
