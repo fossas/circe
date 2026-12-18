@@ -504,6 +504,10 @@ fn is_whiteout(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the tests build archives in memory"
+)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
@@ -537,7 +541,6 @@ mod tests {
         Symlink(&'static str),
     }
 
-    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
     fn layer(nodes: &[(&str, Node)]) -> Vec<u8> {
         let mut builder = Builder::new(Vec::new());
         for (path, node) in nodes {
@@ -627,7 +630,6 @@ mod tests {
     /// - A mode that can't be parsed is ignored.
     /// - A contiguous file is unpacked as a regular file.
     #[tokio::test]
-    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
     async fn unpacks_unusual_entries() -> Result<()> {
         let mut builder = Builder::new(Vec::new());
 
@@ -710,7 +712,6 @@ mod tests {
     /// old-style entry whose path ends in `/`. The owner can read and write all of them.
     #[cfg(unix)]
     #[tokio::test]
-    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
     async fn owner_can_use_entries_unpacked_as_another_type() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
@@ -762,7 +763,6 @@ mod tests {
     /// A hard link added by a layer doesn't change the permissions of the file it links to.
     #[cfg(unix)]
     #[tokio::test]
-    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
     async fn hard_link_keeps_target_permissions() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
