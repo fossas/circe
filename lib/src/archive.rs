@@ -125,7 +125,7 @@ struct OciDescriptor {
     platform: Option<OciPlatform>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 struct OciPlatform {
     os: String,
     architecture: String,
@@ -334,7 +334,7 @@ impl Contents {
         index: &OciIndex,
         platform: Option<&Platform>,
     ) -> Result<Option<Vec<Layer>>> {
-        let images = self.oci_images(index, None, &mut HashSet::new());
+        let images = self.oci_images(index, None, &mut HashSet::new(), MAX_DEPTH);
         let multiple = images.len() > 1;
         let mut available = images
             .into_iter()
@@ -438,26 +438,33 @@ impl Contents {
     ///
     /// Only the digests in the inner index point to image manifests.
     ///
-    /// Each nested index is read once, so that an index listed many times, or in a cycle,
-    /// can't make this run for a long time.
+    /// Each nested index is read once for each platform, so that an index listed many times
+    /// can't make this run for a long time. `depth` stops a long chain of indexes.
     fn oci_images(
         &self,
         index: &OciIndex,
         parent: Option<&OciPlatform>,
-        visited: &mut HashSet<String>,
+        visited: &mut HashSet<(String, Option<OciPlatform>)>,
+        depth: usize,
     ) -> Vec<OciImage> {
         let mut images = Vec::new();
+        if depth == 0 {
+            return images;
+        }
         for descriptor in &index.manifests {
             let platform = descriptor.platform.as_ref().or(parent);
             if platform.is_some_and(OciPlatform::is_unknown) {
                 continue;
             }
 
+            let key = (descriptor.digest.as_hex(), platform.cloned());
+            if visited.contains(&key) {
+                continue;
+            }
             let blob = self.blob(&descriptor.digest);
             if let Some(nested) = blob.and_then(File::parse::<OciIndex>) {
-                if visited.insert(descriptor.digest.as_hex()) {
-                    images.extend(self.oci_images(&nested, platform, visited));
-                }
+                visited.insert(key);
+                images.extend(self.oci_images(&nested, platform, visited, depth - 1));
                 continue;
             }
 

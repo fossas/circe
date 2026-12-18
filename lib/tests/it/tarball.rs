@@ -350,6 +350,30 @@ async fn repeated_nested_index_is_read_once() -> Result<()> {
     Ok(())
 }
 
+/// A chain of indexes longer than circe follows is an error, not a stack overflow.
+#[tokio::test]
+async fn long_index_chain_is_an_error() -> Result<()> {
+    let mut archive = TestArchive::new();
+    let mut digest = sha256(b"missing");
+    for _ in 0..10_000 {
+        let index = json!({ "manifests": [{ "digest": digest }] }).to_string();
+        archive = archive.blob(index.as_bytes())?;
+        digest = sha256(index.as_bytes());
+    }
+    let archive = archive
+        .json(
+            "index.json",
+            &json!({ "manifests": [{ "digest": digest }] }),
+        )?
+        .write()
+        .await?;
+
+    let error = open(archive.file_path(), None).await.expect_err("open");
+    let error = format!("{error:#}");
+    assert!(error.contains("its index lists"), "{error}");
+    Ok(())
+}
+
 /// JSON may start with whitespace.
 #[tokio::test]
 async fn manifest_with_leading_whitespace() -> Result<()> {
