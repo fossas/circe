@@ -527,34 +527,27 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
     #[cfg(unix)]
     let destination = unpack_destination(output, &entry.path()?);
     #[cfg(unix)]
-    let created_parents = destination
-        .as_deref()
-        .map(|path| missing_parents(output, path))
-        .unwrap_or_default();
+    let existing = destination.as_deref().and_then(file_id);
+
+    // `tar` would create missing parent directories with the permissions the umask allows,
+    // so other users in the group could add files to them while the entry is unpacked.
+    #[cfg(unix)]
+    if let Some(path) = &destination {
+        create_parents(output, path)?;
+    }
 
     let unpacked = entry.unpack_in(output);
 
     #[cfg(unix)]
     if let Some(path) = destination {
-        // `tar` creates missing parent directories with the permissions the umask allows,
-        // so other users in the group may be able to write to them.
-        // This runs even if unpacking failed, because `tar` may have created some of them first.
-        for dir in created_parents {
-            if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
-                let restricted = restrict_permissions(&dir, 0);
-                if unpacked.is_ok() {
-                    restricted?;
-                }
-            }
-        }
-
         // If unpacking failed partway, `tar` may have created the file without setting its mode.
-        // It may also have failed before checking that the path is inside `output`.
+        // Only change what this unpack created, and only inside `output`:
+        // `tar` may have failed before it checked the path.
         // An entry such as `./` unpacks to `output` itself, and `tar` leaves it alone.
         let restrict = path != output
             && match &unpacked {
                 Ok(unpacked) => *unpacked,
-                Err(_) => is_inside(output, &path),
+                Err(_) => is_inside(output, &path) && file_id(&path) != existing,
             };
 
         // A hard link is another name for a file that was already unpacked, and that file may also
@@ -613,16 +606,39 @@ fn unpack_destination(output: &Path, entry_path: &Path) -> Option<PathBuf> {
     Some(path)
 }
 
-/// The parent directories of `path` inside `output` that don't exist yet.
+/// Create the parent directories of `path` inside `output` that don't exist yet,
+/// without write access for group and other users.
 ///
-/// [`Entry::unpack_in`] creates these only after checking that they are inside `output`.
+/// Like [`Entry::unpack_in`], this only creates a directory inside `output`.
+/// If one isn't, this stops, and `unpack_in` reports the error.
 #[cfg(unix)]
-fn missing_parents(output: &Path, path: &Path) -> Vec<PathBuf> {
-    path.ancestors()
+fn create_parents(output: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let missing = path
+        .ancestors()
         .skip(1)
         .take_while(|dir| *dir != output && std::fs::symlink_metadata(dir).is_err())
-        .map(Path::to_path_buf)
-        .collect()
+        .collect::<Vec<_>>();
+    for dir in missing.into_iter().rev() {
+        if !is_inside(output, dir) {
+            return Ok(());
+        }
+        match std::fs::DirBuilder::new().mode(0o755).create(dir) {
+            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The device and inode of the file at `path`, without following a symlink there.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }
 
 /// Whether the directory that holds `path` is inside `output`, after following symlinks.
@@ -936,6 +952,66 @@ mod tests {
             let metadata = tokio::fs::symlink_metadata(output.dir_path().join(path)).await?;
             assert_eq!(metadata.permissions().mode() & 0o777, 0o755, "{path}");
         }
+        Ok(())
+    }
+
+    /// Another user in the group must not be able to add files to a new directory
+    /// while the rest of the layer downloads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unlisted_parent_directories_are_protected_during_unpack() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _umask = Umask::set(0o002);
+        let output = async_tempfile::TempDir::new().await?;
+        let content = layer(&[("nested/deeper/file", Node::File(0o644, "content"))]);
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Chunk>(4);
+        let stream = futures_lite::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|chunk| (chunk, rx))
+        });
+        let dir = output.dir_path().to_owned();
+        let apply = tokio::spawn(async move {
+            let filters = Filters::parse_glob(["**"])?;
+            apply_tarball(&filters, Box::pin(stream), &dir).await
+        });
+
+        // Send the header and part of the content, then wait for the file to appear.
+        tx.send(Ok(Bytes::copy_from_slice(&content[..512 + 3])))
+            .await?;
+        let file = output.dir_path().join("nested/deeper/file");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !file.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(file.exists(), "file created");
+
+        for path in ["nested", "nested/deeper"] {
+            let metadata = tokio::fs::symlink_metadata(output.dir_path().join(path)).await?;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o755, "{path}");
+        }
+
+        tx.send(Ok(Bytes::copy_from_slice(&content[512 + 3..])))
+            .await?;
+        drop(tx);
+        apply.await.context("join apply")?
+    }
+
+    /// `tar` rejects a directory entry where a file already exists, without changing the file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_unpack_leaves_existing_file_alone() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let output = async_tempfile::TempDir::new().await?;
+        let existing = output.dir_path().join("shared");
+        tokio::fs::write(&existing, "content").await?;
+        tokio::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o664)).await?;
+
+        apply(&layer(&[("shared", Node::Dir(0o755))]), output.dir_path()).await?;
+
+        let metadata = tokio::fs::symlink_metadata(&existing).await?;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o664);
         Ok(())
     }
 
