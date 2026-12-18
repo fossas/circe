@@ -153,9 +153,16 @@ async fn reexport(opts: &Options, tag: String, registry: impl Source) -> Result<
     // I think this is worth the cost unless it demonstrates to the contrary..
     let digest = registry.digest().await.context("get image digest")?;
     let tarball = TempFile::new().await.context("create tarball")?;
+    // `Builder::new` is banned because the `tar` crate blocks the thread it runs on.
+    // It's allowed here because every write to `builder` goes through `append` or
+    // `run_blocking`, which run it on a blocking thread. Add any new write the same way.
+    //
+    // Two small blocking calls still run on the async thread: `File::create` opens the file,
+    // and if this function returns early with an error, dropping `builder` writes
+    // the 1 KiB end-of-archive marker.
     #[expect(
         clippy::disallowed_methods,
-        reason = "only `append` and `run_blocking` use the builder"
+        reason = "writes to `builder` run on a blocking thread"
     )]
     let mut builder = File::create(tarball.file_path())
         .map(Builder::new)
