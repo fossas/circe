@@ -79,7 +79,9 @@ jobs:
             MINOR=$(echo "$CURRENT" | cut -d. -f2)
             PATCH=$(echo "$CURRENT" | cut -d. -f3)
             GIT_SHA=$(git rev-parse --short HEAD)
-            cargo set-version "${MAJOR}.${MINOR}.$((PATCH + 1))-${GIT_SHA}"
+            # The "g" keeps a sha like 0363646 from being read as a number,
+            # which semver rejects because of the leading zero.
+            cargo set-version "${MAJOR}.${MINOR}.$((PATCH + 1))-g${GIT_SHA}"
           fi
 
       - name: build

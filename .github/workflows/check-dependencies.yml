@@ -1,5 +1,10 @@
 name: dependencies
-on: push
+on:
+  push:
+  workflow_dispatch:
+  # New vulnerabilities are published even when nobody pushes to this repo.
+  schedule:
+    - cron: "0 16 * * 1" # Mondays at 16:00 UTC
 
 jobs:
   check-fossa:

@@ -1,19 +1,1 @@
-# Default owner for everything else.
 * @fossas/analysis
-
-# The following files have no owner,
-# this allows PRs that only update dependencies
-# to be merged without review
-# (e.g. by dependabot or by team members).
-#
-# The codeowners file is parsed in bottom-up precedence,
-# so these are matched before the universal glob above.
-**/Cargo.toml
-Cargo.lock
-Cargo.toml
-
-# In addition to the above, PRs that only update Cargo.toml and the changelog
-# are releases, and are able to be merged without review.
-**/Cargo.toml
-CHANGELOG.md
-Cargo.toml
