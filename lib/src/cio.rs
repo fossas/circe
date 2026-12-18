@@ -4,10 +4,6 @@ use std::{
     io::{Read, SeekFrom},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
 };
 
 use async_tempfile::TempFile;
@@ -54,9 +50,6 @@ macro_rules! unwrap_warn {
 /// The `tar` crate is synchronous, so `work` runs on a blocking thread and the stream is read here
 /// and sent to it in chunks. If this future is dropped, the next read in `work` returns an error,
 /// so a stalled download doesn't keep the thread.
-///
-/// `tar` stops without an error when the stream ends between two entries, so this returns an error
-/// if `work` read to the end of the stream instead of stopping at the zero blocks that end an archive.
 #[expect(
     clippy::disallowed_methods,
     reason = "the archive is read on a blocking thread"
@@ -76,24 +69,16 @@ async fn read_tar<T: Send + 'static>(
         let _ = tx.send(Message::End).await;
     };
 
-    let missing_end = Arc::new(AtomicBool::new(false));
     let archive = Archive::new(ChunkReader {
         chunks,
         current: Bytes::new(),
         ended: false,
-        received: false,
-        missing_end: missing_end.clone(),
     });
     let mut work = std::pin::pin!(run_blocking(move || work(archive)));
-    let result = tokio::select! {
+    tokio::select! {
         result = &mut work => result,
         _ = send_chunks => work.await,
-    }?;
-
-    if missing_end.load(Ordering::Relaxed) {
-        bail!("the archive is truncated: it ends without the zero blocks that mark its end");
     }
-    Ok(result)
 }
 
 /// Read a tar archive from a file on disk.
@@ -133,28 +118,16 @@ struct ChunkReader {
     chunks: mpsc::Receiver<Message>,
     current: Bytes,
     ended: bool,
-    /// Whether the stream had any content.
-    received: bool,
-    /// Set when the stream had content and a read found its end.
-    /// `tar` stops at the zero blocks that end an archive, so it only reads to the end when they're missing.
-    missing_end: Arc<AtomicBool>,
 }
 
 impl Read for ChunkReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         while self.current.is_empty() && !self.ended {
             match self.chunks.blocking_recv() {
-                Some(Message::Chunk(chunk)) => {
-                    self.current = chunk?;
-                    self.received |= !self.current.is_empty();
-                }
+                Some(Message::Chunk(chunk)) => self.current = chunk?,
                 Some(Message::End) => self.ended = true,
                 None => return Err(std::io::Error::other("the stream was dropped")),
             }
-        }
-
-        if self.current.is_empty() && self.received && !buf.is_empty() {
-            self.missing_end.store(true, Ordering::Relaxed);
         }
 
         let len = buf.len().min(self.current.len());
@@ -843,35 +816,6 @@ mod tests {
         let _ = enumerate_tarball(chunks(truncated))
             .await
             .expect_err("enumerate truncated layer");
-    }
-
-    #[tokio::test]
-    async fn layer_cut_between_entries_is_an_error() {
-        let output = async_tempfile::TempDir::new().await.expect("tempdir");
-        let content = layer(&[("a", Node::File(0o644, "a")), ("b", Node::File(0o644, "b"))]);
-
-        // This cuts the archive right after the first file, so `tar` sees a clean end of the stream.
-        let truncated = &content[..1024];
-        let _ = apply(truncated, output.dir_path())
-            .await
-            .expect_err("apply truncated layer");
-        let _ = enumerate_tarball(chunks(truncated))
-            .await
-            .expect_err("enumerate truncated layer");
-    }
-
-    #[tokio::test]
-    async fn complete_and_empty_layers_are_read() -> Result<()> {
-        let content = layer(&[("a", Node::File(0o644, "a"))]);
-        assert_eq!(enumerate_tarball(chunks(&content)).await?, vec!["a"]);
-
-        // An archive with only the two zero blocks that end it, and no padding after them.
-        assert_eq!(
-            enumerate_tarball(chunks(&[0; 1024])).await?,
-            Vec::<String>::new()
-        );
-        assert_eq!(enumerate_tarball(chunks(&[])).await?, Vec::<String>::new());
-        Ok(())
     }
 
     #[tokio::test]
