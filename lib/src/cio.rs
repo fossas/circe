@@ -141,16 +141,17 @@ impl TarWriter {
     pub async fn append(&mut self, path: &Path, name: impl AsRef<Path>) -> Result<()> {
         let mut builder = self.0.take().ok_or_eyre("an earlier write failed")?;
         let (path, name) = (path.to_owned(), name.as_ref().to_owned());
-        let builder = run_blocking(move || match builder.append_path_with_name(path, name) {
-            Ok(()) => Ok(builder),
-            Err(err) => {
-                // Drop the builder here, on the blocking thread, without writing the
-                // end-of-archive marker after the broken entry.
-                builder.get_mut().discard = true;
-                Err(err).context("append to tarball")
-            }
+        let mut builder = run_blocking(move || {
+            let appended = builder.append_path_with_name(path, name);
+            // If the caller stops waiting, the builder is dropped wherever the task's handle is
+            // dropped, which may be an async thread. Discard first, so that drop writes nothing.
+            // After a failed append, this also leaves out the end-of-archive marker.
+            builder.get_mut().discard = true;
+            appended.context("append to tarball")?;
+            Ok(builder)
         })
         .await?;
+        builder.get_mut().discard = false;
         self.0 = Some(builder);
         Ok(())
     }
@@ -515,85 +516,109 @@ fn unpack_entry(entry: &mut Entry<'_, impl Read>, output: &Path) -> std::io::Res
     }
 
     #[cfg(unix)]
-    let created_parents = missing_parents(output, &entry.path()?);
+    let destination = unpack_destination(output, &entry.path()?);
+    #[cfg(unix)]
+    let created_parents = destination
+        .as_deref()
+        .map(|path| missing_parents(output, path))
+        .unwrap_or_default();
+
     let unpacked = entry.unpack_in(output);
 
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
+    if let Some(path) = destination {
         // `tar` creates missing parent directories with the permissions the umask allows,
         // so other users in the group may be able to write to them.
         // This runs even if unpacking failed, because `tar` may have created some of them first.
         for dir in created_parents {
-            let Ok(metadata) = std::fs::symlink_metadata(&dir) else {
-                continue;
-            };
-            let mut permissions = metadata.permissions();
-            let mode = permissions.mode() & !0o022;
-            if metadata.is_dir() && permissions.mode() != mode {
-                permissions.set_mode(mode);
-                std::fs::set_permissions(&dir, permissions)?;
+            if std::fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
+                restrict_permissions(&dir, 0)?;
             }
         }
-    }
-    let unpacked = unpacked?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+        // If unpacking failed partway, `tar` may have created the file without setting its mode.
+        // It may also have failed before checking that the path is inside `output`.
+        let restrict = match &unpacked {
+            Ok(unpacked) => *unpacked,
+            Err(_) => is_inside(output, &path),
+        };
 
-        // Check what `tar` created instead of the entry type, because they can differ:
-        // `tar` creates a regular file for device files, FIFOs and unknown types,
-        // and a directory for an old-style entry whose path ends in `/`.
         // A hard link is another name for a file that was already unpacked, and that file may also
         // have names outside `output`, so its permissions are left alone.
-        if unpacked && !kind.is_hard_link() {
-            let path = output.join(strip_root(entry.path()?));
-            let metadata = std::fs::symlink_metadata(&path)?;
-            let owner = match metadata.file_type() {
-                kind if kind.is_dir() => Some(0o700),
-                kind if kind.is_file() => Some(0o600),
+        if restrict && !kind.is_hard_link() {
+            // Check what `tar` created instead of the entry type, because they can differ:
+            // `tar` creates a regular file for device files, FIFOs and unknown types,
+            // and a directory for an old-style entry whose path ends in `/`.
+            // Some entries, such as PAX global headers, create nothing.
+            let owner = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_dir() => Some(0o700),
+                Ok(metadata) if metadata.is_file() => Some(0o600),
                 _ => None,
             };
 
             // `tar` doesn't set permissions when the mode in the header can't be parsed,
             // so this also removes write access for other users, as the archive's mask does.
             if let Some(owner) = owner {
-                let mut permissions = metadata.permissions();
-                let mode = (permissions.mode() | owner) & !0o022;
-                if permissions.mode() != mode {
-                    permissions.set_mode(mode);
-                    std::fs::set_permissions(&path, permissions)?;
+                let restricted = restrict_permissions(&path, owner);
+                if unpacked.is_ok() {
+                    restricted?;
                 }
             }
         }
     }
 
-    Ok(unpacked)
+    unpacked
 }
 
-/// The parent directories of `entry_path` inside `output` that don't exist yet.
-///
-/// This builds the destination the same way as [`Entry::unpack_in`], which creates these
-/// directories only after checking that they are inside `output`.
+/// Remove write access for group and other users from `path`, and add the `owner` bits.
 #[cfg(unix)]
-fn missing_parents(output: &Path, entry_path: &Path) -> Vec<PathBuf> {
+fn restrict_permissions(path: &Path, owner: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut permissions = std::fs::symlink_metadata(path)?.permissions();
+    let mode = (permissions.mode() | owner) & !0o022;
+    if permissions.mode() != mode {
+        permissions.set_mode(mode);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+/// Where [`Entry::unpack_in`] unpacks an entry, or `None` if it skips the entry
+/// because its path contains `..`.
+#[cfg(unix)]
+fn unpack_destination(output: &Path, entry_path: &Path) -> Option<PathBuf> {
     let mut path = output.to_path_buf();
     for part in entry_path.components() {
         match part {
             std::path::Component::Normal(part) => path.push(part),
-            // `tar` skips these entries without creating anything.
-            std::path::Component::ParentDir => return Vec::new(),
+            std::path::Component::ParentDir => return None,
             _ => {}
         }
     }
+    Some(path)
+}
 
+/// The parent directories of `path` inside `output` that don't exist yet.
+///
+/// [`Entry::unpack_in`] creates these only after checking that they are inside `output`.
+#[cfg(unix)]
+fn missing_parents(output: &Path, path: &Path) -> Vec<PathBuf> {
     path.ancestors()
         .skip(1)
         .take_while(|dir| *dir != output && std::fs::symlink_metadata(dir).is_err())
         .map(Path::to_path_buf)
         .collect()
+}
+
+/// Whether the directory that holds `path` is inside `output`, after following symlinks.
+#[cfg(unix)]
+fn is_inside(output: &Path, path: &Path) -> bool {
+    let parent = path.parent().and_then(|parent| parent.canonicalize().ok());
+    let output = output.canonicalize().ok();
+    parent
+        .zip(output)
+        .is_some_and(|(parent, output)| parent.starts_with(output))
 }
 
 /// Enumerate files in a tarball.
@@ -856,21 +881,34 @@ mod tests {
         Ok(())
     }
 
+    /// Sets the umask until dropped.
+    /// The umask applies to the whole process, so tests that use this rely on nextest
+    /// running each test in its own process.
+    #[cfg(unix)]
+    struct Umask(rustix::fs::Mode);
+
+    #[cfg(unix)]
+    impl Umask {
+        fn set(mask: rustix::fs::RawMode) -> Self {
+            let mask = rustix::fs::Mode::from_raw_mode(mask);
+            Self(rustix::process::umask(mask))
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Umask {
+        fn drop(&mut self) {
+            rustix::process::umask(self.0);
+        }
+    }
+
     /// A layer doesn't have to list the directories its files are in.
-    /// The umask is set for the whole process, so this relies on nextest running each test in its own process.
     #[cfg(unix)]
     #[tokio::test]
     async fn unlisted_parent_directories_are_only_writable_by_owner() -> Result<()> {
-        use rustix::{fs::Mode, process::umask};
         use std::os::unix::fs::PermissionsExt;
 
-        struct RestoreUmask(Mode);
-        impl Drop for RestoreUmask {
-            fn drop(&mut self) {
-                umask(self.0);
-            }
-        }
-        let _restore = RestoreUmask(umask(Mode::from_raw_mode(0o002)));
+        let _umask = Umask::set(0o002);
 
         let output = async_tempfile::TempDir::new().await?;
         let content = layer(&[
@@ -885,6 +923,48 @@ mod tests {
             assert_eq!(metadata.permissions().mode() & 0o777, 0o755, "{path}");
         }
         Ok(())
+    }
+
+    /// `tar` creates a file before copying its content, and sets its mode only after that.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_cut_off_partway_is_only_writable_by_owner() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _umask = Umask::set(0);
+        let output = async_tempfile::TempDir::new().await?;
+        let content = layer(&[("a", Node::File(0o400, "content"))]);
+
+        // Cut the archive inside the content of the file.
+        let _ = apply(&content[..512 + 3], output.dir_path())
+            .await
+            .expect_err("apply truncated layer");
+
+        let metadata = tokio::fs::metadata(output.dir_path().join("a")).await?;
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+        Ok(())
+    }
+
+    /// A PAX global header is returned as an entry, but `tar` creates nothing for it.
+    #[tokio::test]
+    #[expect(clippy::disallowed_methods, reason = "writes to memory in a test")]
+    async fn pax_global_header_unpacks_without_error() -> Result<()> {
+        let mut builder = Builder::new(Vec::new());
+        let mut header = Header::new_ustar();
+        header.set_entry_type(EntryType::XGlobalHeader);
+        header.set_size(0);
+        builder.append_data(&mut header, "pax_global_header", std::io::empty())?;
+        let content = builder.into_inner()?;
+
+        let output = async_tempfile::TempDir::new().await?;
+        let dir = output.dir_path().to_owned();
+        read_tar(chunks(&content), move |mut archive| {
+            for entry in archive.entries()? {
+                unpack_entry(&mut entry?, &dir).context("unpack entry")?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
@@ -1109,18 +1189,43 @@ mod tests {
 
         let mut writer = TarWriter::create(&dir.dir_path().join("out.tar")).await?;
         let missing = dir.dir_path().join("missing");
-        writer
+        let _ = writer
             .append(&missing, "missing")
             .await
             .expect_err("append a missing file");
-        writer
+        let _ = writer
             .append(&source, "source")
             .await
             .expect_err("append after a failed append");
-        writer
+        let _ = writer
             .finish()
             .await
             .expect_err("finish after a failed append");
+        Ok(())
+    }
+
+    /// If the caller stops waiting after the blocking task finished, the builder is dropped here,
+    /// on the async thread, so it must not write anything.
+    #[tokio::test]
+    async fn cancelled_append_writes_nothing_when_dropped() -> Result<()> {
+        let dir = async_tempfile::TempDir::new().await?;
+        let source = dir.dir_path().join("source");
+        tokio::fs::write(&source, "content").await?;
+        let tarball = dir.dir_path().join("out.tar");
+
+        let mut writer = TarWriter::create(&tarball).await?;
+        let mut append = Box::pin(writer.append(&source, "source"));
+        assert!(futures_lite::future::poll_once(&mut append).await.is_none());
+
+        // Wait for the blocking task to finish without polling the append again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::metadata(&tarball)?.len() < 1024 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        drop(append);
+        assert_eq!(std::fs::metadata(&tarball)?.len(), 1024);
         Ok(())
     }
 
